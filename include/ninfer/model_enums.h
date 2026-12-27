@@ -120,6 +120,8 @@ enum class TensorAttention : std::uint8_t {
     Positions,
     // Mistral 5 host/disk experts: place complete target DSA layers with their FP8 KV.
     Layers,
+    // Mistral 5: also balance whole GDP mixers and rank-local recurrent state.
+    BalancedLayers,
 };
 
 // Expert parallelism over Gemma 4, Flint or Inkling 2 device experts: which routed experts each

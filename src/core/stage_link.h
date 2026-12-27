@@ -94,6 +94,9 @@ struct StageLinkOptions {
     bool force_staged = false;
     // Opt in only for callers of ordered_transfer (no extra VRAM or pinned host slots).
     bool prefer_peer = false;
+    // Test/qualification override: exercise the verified receiver-side path even when a
+    // sender-side mapping also exists. Never bypass topology verification.
+    bool prefer_peer_read = false;
 };
 
 // How many pieces an eager transfer is split into so the D2H of one piece overlaps the H2D of the

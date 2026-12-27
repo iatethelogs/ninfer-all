@@ -251,15 +251,19 @@ int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged,
 // The Mistral holder's direct link has no staging buffer. Exercise the exact ordered round
 // trip with two physical GPUs, distinct buffers, graph capture and repeated replay. When this
 // host has no peer mapping, only the explicitly tested fallback can run.
-int check_ordered_holder_link(ninfer::DeviceContext& ctx, bool force_staged, std::size_t bytes) {
+int check_ordered_holder_link(ninfer::DeviceContext& ctx, bool force_staged, std::size_t bytes,
+                              bool prefer_read = false) {
     using ninfer::LinkTransport;
     int failures = 0;
-    ninfer::StageLink down(
-        ctx, 0, 1, {.slot_bytes = bytes, .force_staged = force_staged, .prefer_peer = true});
-    ninfer::StageLink up(ctx, 1, 0,
-                         {.slot_bytes = bytes, .force_staged = force_staged, .prefer_peer = true});
+    const ninfer::StageLinkOptions options{.slot_bytes = bytes,
+                                          .force_staged = force_staged,
+                                          .prefer_peer = true,
+                                          .prefer_peer_read = prefer_read};
+    ninfer::StageLink down(ctx, 0, 1, options);
+    ninfer::StageLink up(ctx, 1, 0, options);
     const auto expected = [&](std::size_t from, std::size_t to) {
         if (force_staged) { return LinkTransport::StagedHost; }
+        if (prefer_read && ctx.peer_access(to, from)) { return LinkTransport::PeerRead; }
         if (ctx.peer_access(from, to)) { return LinkTransport::PeerWrite; }
         if (ctx.peer_access(to, from)) { return LinkTransport::PeerRead; }
         return LinkTransport::StagedHost;
@@ -397,6 +401,9 @@ int run() {
             for (const std::size_t bytes : {std::size_t(19), std::size_t((1U << 20) + 37)}) {
                 failures += check_ordered_holder_link(cards, false, bytes);
                 failures += check_ordered_holder_link(cards, true, bytes);
+                if (cards.peer_access(0, 1) || cards.peer_access(1, 0)) {
+                    failures += check_ordered_holder_link(cards, false, bytes, true);
+                }
             }
             if (!cards.peer_access(0, 1) && !cards.peer_access(1, 0)) {
                 std::cout << "SKIP: direct P2P path, no verified peer access\n";

@@ -103,12 +103,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 uses NoPE with 1 to 1048576 positions");
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
-    const bool distribute               = options.tensor_attention == TensorAttention::Layers;
+    const bool balanced   = options.tensor_attention == TensorAttention::BalancedLayers;
+    const bool distribute = balanced || options.tensor_attention == TensorAttention::Layers;
     if (distribute &&
         (!options.tensor_parallel || options.expert_residency == ExpertResidency::Device ||
          form != KvForm::Exact || options.kv_page_budget_mib)) {
         throw std::invalid_argument(
-            "Mistral 5: --tensor-attention layers requires --tensor-parallel, "
+            "Mistral 5: --tensor-attention layers or balanced requires --tensor-parallel, "
             "host or disk experts, --kv-dtype fp8 and no --kv-page-budget");
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
@@ -167,6 +168,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         const std::string layout =
             reader.directory().component("text").config.at("hybrid_layer_pattern");
         const auto attention = std::uint64_t(std::ranges::count(layout, '*'));
+        const auto gdp_layers = std::uint64_t(std::ranges::count(layout, 'M'));
+        if (balanced && !gdp_layers) {
+            throw std::invalid_argument("Mistral 5: balanced mode needs GDP layers");
+        }
         // A sealed cache takes less than the exact rows.
         const int row = row_layout(form == KvForm::Index ? KvForm::Exact : form).bytes;
         // Beside an automatic expert cache the attention caches grow with their sequences, which
@@ -208,7 +213,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         const std::uint64_t recurrent = states * recurrent_state_bytes(reader, mtp);
         ranks                             = place_matrices(
             reader, held, rank_free_bytes(device), caches + recurrent + vision, share,
-            distribute ? std::uint64_t(row) * options.max_context * options.max_concurrency : 0);
+            distribute ? std::uint64_t(row) * options.max_context * options.max_concurrency : 0,
+            balanced ? states * recurrent_state_bytes(reader, false) / gdp_layers : 0);
         // Flash's drafts do not pay where its first device is this short of memory: over two RTX
         // 4090, experts in host memory, without drafts and with two, prompts of 57,000 tokens took
         // 44.6 and 76.5 s (the MTP block takes the room of their spans), those of 3,700 6.5 and
@@ -217,6 +223,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         if (distribute && std::ranges::none_of(ranks.attention, [](int r) { return r != 0; })) {
             throw DeviceMemoryExhausted(
                 "Mistral 5: no peer has room for a complete attention layer and its KV");
+        }
+        if (balanced && std::ranges::none_of(ranks.gdp, [](int r) { return r != 0; })) {
+            throw DeviceMemoryExhausted(
+                "Mistral 5: no peer has room for a GDP mixer and its state");
         }
         if (mtp && options.speculative.automatic && ranks.moved() &&
             reader.directory().component("text").config.at("dim") == Flash::hidden) {
@@ -455,6 +465,16 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                            : hot                 ? " a layer, the most routed first, each device's "
                                                    "on that device"
                                                  : ", each device's on that device");
+        if (balanced) {
+            const auto target_count = [&](char kind) {
+                return std::ranges::count_if(
+                    model->layers, [&](const Layer& l) { return l.kind == kind && l.q.rank == 0; });
+            };
+            publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Info,
+                "Mistral 5: balanced rank 0 holds %zu GDP mixers and %zu target DSA layers",
+                std::size_t(target_count('M')), std::size_t(target_count('*')));
+        }
         for (std::size_t r = 1; r < device.size(); ++r) {
             const auto dsa = std::ranges::count(ranks.attention, int(r));
             if (dsa) {
@@ -463,8 +483,15 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                     "Mistral 5: device %zu holds %zu target attention layers and their FP8 KV", r,
                     std::size_t(dsa));
             }
+            const auto gdp = std::ranges::count(ranks.gdp, int(r));
+            if (gdp) {
+                publish_diagnostic(
+                    options.diagnostic_observer, DiagnosticLevel::Info,
+                    "Mistral 5: rank %zu holds %zu GDP mixers and their recurrent state", r,
+                    std::size_t(gdp));
+            }
             const auto mlps = std::ranges::count(ranks.mlp, int(r));
-            if (dsa || mlps || ranks.head == int(r)) {
+            if (dsa || gdp || mlps || ranks.head == int(r)) {
                 const auto down =
                     ordered_link_transport(device.same_physical_device(0, r), false, true,
                                            device.peer_access(0, r), device.peer_access(r, 0));

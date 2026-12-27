@@ -53,6 +53,63 @@ int main() {
     std::array<std::uint64_t, 2> enough{10 * GiB, 10 * GiB};
     const auto opt_in = distribute_attention(payloads, enough, 0, 4 * GiB, GiB);
     if (opt_in.moved != payload || opt_in.ranks.front() != 1) { return 7; }
-    std::cout << "PASS Mistral 5 whole attention placement and 2 x 524288 FP8 layout\n";
+    // Balanced mode: 32 GDP layers as in Nano. Each local GDP state contains its own
+    // recurrent matrix and three-token convolution history, and every trail row has its
+    // local stride rather than a global stride. Reuse the peer room after the FP8 placement.
+    constexpr std::size_t state_stride =
+        24 * 128 * 64 * 4 + 3 * (24 * 128 + 3 * 24 * (128 + 64)) * 2;
+    constexpr std::uint64_t state_copies = 20;
+    std::array<std::uint64_t, 32> gdps;
+    gdps.fill((64ULL << 20) + state_copies * state_stride);
+    const auto balanced =
+        distribute_attention(gdps, room, balanced_target(gdps, room.size(), 0), 4 * GiB, GiB);
+    if (std::ranges::count(balanced.ranks, 0) > 7 ||
+        balanced.moved < balanced_target(gdps, room.size(), 0)) {
+        return 8;
+    }
+    for (int r = 1; r < 5; ++r) {
+        if (std::ranges::count(balanced.ranks, r) == 0 || room[r] < 4 * GiB) { return 9; }
+    }
+    std::vector<std::size_t> state_ranks(balanced.ranks.begin(), balanced.ranks.end());
+    const auto state =
+        attention_cache_layout(state_ranks, std::vector<std::size_t>(32, state_stride), 5);
+    // MTP's previous hidden row is appended to the root, never interleaved into the peer state.
+    constexpr std::size_t mtp = 3072 * 2;
+    auto strides              = state.rank_row_bytes;
+    const auto mtp_offset     = strides[0];
+    strides[0] += mtp;
+    const auto logical = std::accumulate(strides.begin(), strides.end(), 0ULL);
+    if (logical != 32 * state_stride + mtp || mtp_offset % state_stride) { return 10; }
+    // Model three verification rows and use distinct sentinels per layer/row. Recover the
+    // canonical image from local row offsets and assert disjointness and rollback identity.
+    constexpr std::size_t marker_stride = 3;
+    auto layout_small =
+        attention_cache_layout(state_ranks, std::vector<std::size_t>(32, marker_stride), 5);
+    std::vector<std::vector<std::uint32_t>> local(5);
+    for (std::size_t r = 0; r < local.size(); ++r) {
+        local[r].resize(3 * layout_small.rank_row_bytes[r]);
+    }
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t layer = 0; layer < state_ranks.size(); ++layer) {
+            const auto r      = state_ranks[layer];
+            const auto offset = row * layout_small.rank_row_bytes[r] + layout_small.offsets[layer];
+            if (offset + marker_stride > local[r].size()) { return 11; }
+            for (std::size_t j = 0; j < marker_stride; ++j) {
+                if (local[r][offset + j] != 0) { return 12; }
+                local[r][offset + j] = std::uint32_t(1 + row * 96 + layer * marker_stride + j);
+            }
+        }
+    }
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t layer = 0; layer < state_ranks.size(); ++layer) {
+            const auto r      = state_ranks[layer];
+            const auto offset = row * layout_small.rank_row_bytes[r] + layout_small.offsets[layer];
+            for (std::size_t j = 0; j < marker_stride; ++j) {
+                if (local[r][offset + j] != 1 + row * 96 + layer * marker_stride + j) { return 13; }
+            }
+        }
+    }
+    std::cout << "PASS Mistral 5 whole attention placement and 2 x 524288 FP8 layout; balanced GDP "
+                 "state/trail layout\n";
     return 0;
 }

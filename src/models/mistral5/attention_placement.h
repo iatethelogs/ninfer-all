@@ -2,6 +2,7 @@
 
 // Host-only placement and layout for whole Mistral 5 attention layers.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -40,6 +41,17 @@ inline AttentionPlacement distribute_attention(std::span<const std::uint64_t> pa
         out.moved += payloads[i];
     }
     return out;
+}
+
+// A root that still owns routing, residuals, MTP and the head should keep no more than its
+// equal share of the mixer's payload, subject to each peer's real capacity. Increase
+// the target if the root needs more relief; keep the remainder on the root.
+inline std::uint64_t balanced_target(std::span<const std::uint64_t> payloads, std::size_t ranks,
+                                     std::uint64_t relief) {
+    std::uint64_t total = 0;
+    for (const auto payload : payloads) { total += payload; }
+    if (ranks < 2) { return 0; }
+    return std::max(relief, total - total / ranks);
 }
 
 struct AttentionCacheLayout {

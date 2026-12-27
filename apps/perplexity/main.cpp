@@ -136,7 +136,7 @@ std::string usage_text() {
            "        repository's artifact, fetched once into the Hub's cache)\n"
            "       [--context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
            "       [--tensor-parallel] [--tensor-split A,B,...]\n"
-           "       [--tensor-attention heads|positions|layers] [--invariant-attention]\n"
+           "       [--tensor-attention heads|positions|layers|balanced] [--invariant-attention]\n"
            "       [--expert-placement contiguous|hot]\n"
            "       [--tensor-parallel-transport auto|host|peer-read|peer-write]\n"
            "       [--tensor-parallel-prompt-partials fp32|bf16|int8]\n"

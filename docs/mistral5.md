@@ -731,6 +731,39 @@ smaller shared-context budget. Explicit fixed expert caches reserve all slot KV 
 Sealed and shared-page KV modes are not supported with this option; the existing default stays
 unchanged.
 
+#### Balanced mixer placement
+
+`--tensor-attention balanced` is a separate experimental mode for the same host/disk expert
+parallel configuration. It distributes complete GDP mixers (projections, convolution, delta
+recurrence and output projection) as well as the DSA attention mixers. Each non-root owner
+holds the associated recurrent state, convolution history, checkpoint, branch copy and
+speculative verification trail locally. A rejected draft restores each rank's own trail,
+and resets, checkpoints and holds are joined to the root stream with CUDA events.
+Context images keep their canonical logical layer order, including the MTP previous hidden
+row at the end, regardless of which device owns a layer.
+
+The planner targets roughly an equal share of DSA and GDP weight/state payload for the root,
+subject to the peers' available memory, reserving separate scratch for DSA and GDP on each
+owner. It may keep more on the root when peers cannot take it, or move more if the root needs
+room. This is a conservative byte-based layout heuristic, not a measured FLOP/latency
+balance. The actual per-rank allocation is checked at startup; the prompt-chunk retry handles
+workspace constraints. GPU0 still owns the residual connections, routing, sampling, and
+any matrices that have not been placed on peers. Expert parallelism and the direct holder P2P
+path are retained. The existing `layers` mode remains the comparison baseline.
+
+This is **whole-mixer/layer parallelism plus expert parallelism**, not head-wise tensor
+parallelism: each GDP or DSA mixer runs on one device at a time. A true GDP tensor split
+would require head-wise sharded Q/K/V, convolutions and recurrence, plus a partial output
+projection reduction; DSA's single KV head and indexer need their own partition strategy.
+Such a change is intentionally not claimed here. Neither throughput improvements nor
+GPU correctness should be assumed until the tests below pass on the target hardware.
+
+For a matched performance comparison, run the same command below twice, changing only
+`--tensor-attention balanced` to `--tensor-attention layers` for the control. The startup log additionally
+lists the number of GDP mixers and recurrent-state owners per rank. Check token equality
+and actual TTFT/decode throughput; a redistribution can also run slower because of its
+additional activation transfers, or because it reduces the VRAM available for expert caches.
+
 #### Build and run on five Ampere cards
 
 Use the [native Linux build instructions](build-linux.md) with a CUDA Toolkit compatible with
@@ -738,7 +771,7 @@ the installed driver (12.8 or newer). Do not install a different driver, alter p
 or replace the deployed binary. Once the branch is published, use a separate checkout and build directory:
 
 ```bash
-git clone --branch mistral5-distributed-attention https://github.com/iatethelogs/ninfer-all.git ninfer-distributed
+git clone --branch mistral5-balanced-mixers https://github.com/iatethelogs/ninfer-all.git ninfer-distributed
 cd ninfer-distributed
 scripts/fetch-media-sources.sh
 cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -755,7 +788,7 @@ Adjust the RAM caps to the actual cgroup/host availability; they are not total R
 ```bash
 model=/absolute/path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer
 build-sm86/apps/ninfer-serve "$model" --host 127.0.0.1 --port 8081 \
-  --devices 0,1,2,3,4 --tensor-parallel --tensor-attention layers \
+  --devices 0,1,2,3,4 --tensor-parallel --tensor-attention balanced \
   --expert-residency host --expert-host-mib 32768 --expert-locked-mib 8192 \
   --host-cache-mib 0 --kv-dtype fp8 --max-context 524288 --max-concurrency 2 \
   --prefill-chunk 4096 --cuda-graph
@@ -785,11 +818,18 @@ NINFER_MISTRAL5_TEST_MTP=1 ctest --test-dir build-sm86 \
 # Full allocation AND two live 524288-position slots (very expensive prefill):
 NINFER_MISTRAL5_LONG_CONTEXT=1 ctest --test-dir build-sm86 \
   -R ninfer_mistral5_distributed_attention_slots_real_test -V
+# Balanced GDP state, cross-placement image restore, checkpoint, holds, branch and draft rollback:
+NINFER_MISTRAL5_TEST_BALANCED=1 NINFER_MISTRAL5_TEST_MTP=1 ctest --test-dir build-sm86 \
+  -R 'ninfer_mistral5_distributed_attention_.*real_test' -V
+# Two full live histories retained on the balanced owners:
+NINFER_MISTRAL5_TEST_BALANCED=1 NINFER_MISTRAL5_LONG_CONTEXT=1 ctest --test-dir build-sm86 \
+  -R ninfer_mistral5_distributed_attention_slots_real_test -V
 ```
 
 The host-only test checks the placement and disjoint cache offsets for five devices. The
 short Engine test compares greedy outputs, repeated and altered neighbouring sequences,
-eager versus graph execution and matched wall/phase timings. The slots test checks actual
+eager versus graph execution and matched wall/phase timings. The StageLink test covers both verified P2P directions, including receiver-side peer reads
+on bidirectional systems, and the staged fallback. The slots test checks actual
 remote allocations and per-slot growth and reclamation, image save/restore, graph decode,
 and rollback after a rejected draft. Its full-context mode explicitly retains both histories until
 a batched decode has reached the context ceiling. GPU tests are opt-in and need a real artifact

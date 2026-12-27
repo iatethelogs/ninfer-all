@@ -67,7 +67,9 @@ StageLink::StageLink(const DeviceContext& context, std::size_t from_rank, std::s
     to_device_   = context.rank(to_rank).device;
     transport_   = ordered_link_transport(
         from_device_ == to_device_, options.force_staged, options.prefer_peer,
-        context.peer_access(from_rank, to_rank), context.peer_access(to_rank, from_rank));
+        context.peer_access(from_rank, to_rank) &&
+            !(options.prefer_peer_read && context.peer_access(to_rank, from_rank)),
+        context.peer_access(to_rank, from_rank));
     ring_.resize(slots_);
 
     try {

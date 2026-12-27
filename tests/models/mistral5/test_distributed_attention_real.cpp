@@ -42,13 +42,13 @@ std::vector<int> devices(const char* list) {
     return out;
 }
 
-EngineOptions options_for(const char* artifact, const std::vector<int>& gpus, bool distributed,
+EngineOptions options_for(const char* artifact, const std::vector<int>& gpus, TensorAttention mode,
                           bool graphs, std::uint32_t context) {
     EngineOptions options;
     options.artifact_path         = artifact;
     options.devices               = gpus;
     options.tensor_parallel       = true;
-    options.tensor_attention      = distributed ? TensorAttention::Layers : TensorAttention::Heads;
+    options.tensor_attention                     = mode;
     options.max_context           = context;
     options.max_concurrency       = 2;
     options.prefill_chunk         = 512;
@@ -139,12 +139,14 @@ void confirm_capacity(Engine& engine, std::uint32_t context, bool distributed) {
     }
 }
 
-Replies compare_run(const char* artifact, const std::vector<int>& gpus, bool distributed,
+Replies compare_run(const char* artifact, const std::vector<int>& gpus, TensorAttention mode,
                     bool graphs, const Tokens& a, const Tokens& b) {
-    Engine engine(options_for(artifact, gpus, distributed, graphs, 8192));
-    confirm_capacity(engine, 8192, distributed);
-    const auto name =
-        std::string(distributed ? "layers" : "heads") + (graphs ? "-graph" : "-eager");
+    Engine engine(options_for(artifact, gpus, mode, graphs, 8192));
+    confirm_capacity(engine, 8192, mode != TensorAttention::Heads);
+    const auto name      = std::string(mode == TensorAttention::BalancedLayers ? "balanced"
+                                       : mode == TensorAttention::Layers       ? "layers"
+                                                                               : "heads") +
+                           (graphs ? "-graph" : "-eager");
     const auto reference = group(engine, name, a, b, 32);
     // Different history on slot 1, identical length, same batch shape for slot 0. Both
     // histories exceed DSA's 2048-position selection threshold.
@@ -168,9 +170,13 @@ int main() {
     }
     try {
         const auto gpus = devices(list);
+        const bool balanced = std::getenv("NINFER_MISTRAL5_TEST_BALANCED");
         if (std::getenv("NINFER_MISTRAL5_LONG_CONTEXT")) {
             constexpr std::uint32_t context = 524288, output = 32;
-            Engine engine(options_for(artifact, gpus, true, true, context));
+            Engine engine(
+                options_for(artifact, gpus,
+                            balanced ? TensorAttention::BalancedLayers : TensorAttention::Layers,
+                            true, context));
             confirm_capacity(engine, context, true);
             // Both slots must reach the requested capacity, including actual decode, not
             // merely expose the advertised context in /v1/models.
@@ -179,11 +185,21 @@ int main() {
             require(!engine.has_failed(), "long-context execution failed");
         } else {
             const auto a = prompt(2600, 7), b = prompt(2900, 11);
-            const auto reference = compare_run(artifact, gpus, false, true, a, b);
-            require(compare_run(artifact, gpus, true, true, a, b) == reference,
+            const auto reference = compare_run(artifact, gpus, TensorAttention::Heads, true, a, b);
+            require(compare_run(artifact, gpus, TensorAttention::Layers, true, a, b) == reference,
                     "distributed graph output differs from baseline");
-            require(compare_run(artifact, gpus, true, false, a, b) == reference,
-                    "distributed eager output differs from baseline");
+            if (balanced) {
+                require(compare_run(artifact, gpus, TensorAttention::BalancedLayers, true, a, b) ==
+                            reference,
+                        "balanced graph output differs from the original and layers baselines");
+                require(compare_run(artifact, gpus, TensorAttention::BalancedLayers, false, a, b) ==
+                            reference,
+                        "balanced eager output differs from the baseline");
+            } else {
+                require(compare_run(artifact, gpus, TensorAttention::Layers, false, a, b) ==
+                            reference,
+                        "distributed eager output differs from baseline");
+            }
         }
         std::cout << "PASS Mistral 5 distributed attention\n";
         return 0;

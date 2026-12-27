@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -78,7 +79,9 @@ int main() {
         }
         require(options.devices.size() >= 2, "need two or more GPUs");
         options.tensor_parallel  = true;
-        options.tensor_attention = TensorAttention::Layers;
+        const bool balanced      = std::getenv("NINFER_MISTRAL5_TEST_BALANCED") != nullptr;
+        options.tensor_attention =
+            balanced ? TensorAttention::BalancedLayers : TensorAttention::Layers;
         options.tensor_split.assign(options.devices.size(), 1.0);
         options.expert_residency            = ExpertResidency::Host;
         options.hybrid_experts.host_bytes   = 32ULL << 30;
@@ -91,6 +94,7 @@ int main() {
         options.prefill_chunk         = long_run ? 4096 : 512;
         options.cuda_graph_mode       = CudaGraphMode::On;
         options.context_cache.enabled = true;
+        options.structured_output = true; // also exercise banned-word holds with rank-local GDP
         options.context_cache.host_cache_sharing = true;
         options.speculative.automatic            = false;
         options.speculative.lookup_ngram         = 3;
@@ -101,6 +105,26 @@ int main() {
         }
         DeviceContext device(options.devices);
         device.bind_to_current_thread();
+        const unsigned a_len = long_run ? options.max_context - 16 : 2600;
+        const unsigned b_len = long_run ? options.max_context - 16 : 2900;
+        const std::array<unsigned, 2> slots{0, 1};
+        const std::array<int, 2> anchors{2345, 6789};
+        std::optional<Image> old_a, old_b;
+        std::vector<std::uint16_t> old_logits;
+        // An image saved with the previous layout must be readable by the new layout.
+        // Destroy the first engine before loading the second; never double the GPU weights.
+        if (balanced && !long_run) {
+            auto base_options             = options;
+            base_options.tensor_attention = TensorAttention::Layers;
+            auto base                     = runtime::construct_mistral5(base_options, device);
+            auto& e0                      = *base.instance->executor;
+            fill(e0, 0, a_len, 13);
+            fill(e0, 1, b_len, 29);
+            old_a.emplace(e0, 0);
+            old_b.emplace(e0, 1);
+            e0.decode(slots, anchors);
+            old_logits = logits(e0, 2);
+        }
         auto built = runtime::construct_mistral5(options, device);
         auto& e    = *built.instance->executor;
         require(!e.shared_bytes(), "slots do not have their own full context");
@@ -108,16 +132,21 @@ int main() {
         // Pick a real remote KV owner; the test must not pass on the old placement.
         std::size_t peer = 0;
         for (std::size_t r = 1; r < device.size(); ++r) {
-            if (e.rank_memory(r).kv_bytes) {
+            if (e.memory().kv_grows ? e.rank_memory(r).kv_grows : e.rank_memory(r).kv_bytes != 0) {
                 peer = r;
                 break;
             }
         }
         require(peer != 0, "no remote attention cache");
         const auto initial   = e.rank_memory(peer).kv_backed_bytes;
-        const unsigned a_len = long_run ? options.max_context - 16 : 2600;
-        const unsigned b_len = long_run ? options.max_context - 16 : 2900;
-        const auto before    = Clock::now();
+        if (balanced) {
+            bool gdp_peer = false;
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                gdp_peer |= e.rank_memory(r).trail_bytes != 0;
+            }
+            require(gdp_peer, "no remote GDP verification state");
+        }
+        const auto before = Clock::now();
         fill(e, 0, a_len, 13);
         const auto one = e.rank_memory(peer).kv_backed_bytes;
         fill(e, 1, b_len, 29);
@@ -129,18 +158,46 @@ int main() {
         std::cout << "prefill seconds "
                   << std::chrono::duration<double>(Clock::now() - before).count()
                   << ", remote backed bytes " << initial << " -> " << one << " -> " << two << '\n';
-        const std::array<unsigned, 2> slots{0, 1};
-        const std::array<int, 2> anchors{2345, 6789};
         if (!long_run) {
             Image a(e, 0), b(e, 1);
             e.decode(slots, anchors);
             const auto reference = logits(e, 2);
+            if (balanced) {
+                old_a->restore(e, 0);
+                old_b->restore(e, 1);
+                e.decode(slots, anchors);
+                require(logits(e, 2) == old_logits,
+                        "a canonical image changed when GDP ownership changed");
+                // Check local snapshots, branch restore and a banned-word hold across owners.
+                a.restore(e, 0);
+                b.restore(e, 1);
+                Snapshot sa{}, sb{};
+                e.snapshot(0, sa);
+                e.snapshot(1, sb);
+                e.decode(slots, anchors);
+                (void)logits(e, 2);
+                e.restore(0, sa);
+                e.restore(1, sb);
+                e.hold(0, e.position(0));
+                e.decode(slots, anchors);
+                require(logits(e, 2) == reference, "rank-local checkpoint changed logits");
+                require(e.rewind(0, 1), "rank-local hold failed to rewind");
+                b.restore(e, 1);
+                e.forward_branches(0, std::array<int, 2>{9191, 9282},
+                                   std::array<unsigned, 2>{1, 1});
+                e.decode(slots, anchors);
+                require(logits(e, 2) == reference,
+                        "branch or hold failed to restore rank-local state");
+            }
             a.restore(e, 0);
             b.restore(e, 1);
             e.decode(slots, anchors);
             require(logits(e, 2) == reference, "remote context image restore changed graph logits");
-            fill(e, 0, a_len, 1987);
+            // Restore the reference history before disturbing its neighbour. Never heal
+            // slot 1 after resetting/refilling slot 0: doing so could hide cross-slot writes.
             b.restore(e, 1);
+            fill(e, 0, a_len, 1987);
+            require(e.position(1) == b_len, "neighbour refill changed slot 1 position");
             e.decode(slots, anchors);
             const auto changed = logits(e, 2);
             require(std::equal(reference.begin() + reference.size() / 2, reference.end(),
