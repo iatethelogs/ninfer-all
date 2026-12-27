@@ -248,6 +248,96 @@ int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged,
     return failures;
 }
 
+// The Mistral holder's direct link has no staging buffer. Exercise the exact ordered round
+// trip with two physical GPUs, distinct buffers, graph capture and repeated replay. When this
+// host has no peer mapping, only the explicitly tested fallback can run.
+int check_ordered_holder_link(ninfer::DeviceContext& ctx, bool force_staged, std::size_t bytes) {
+    using ninfer::LinkTransport;
+    int failures = 0;
+    ninfer::StageLink down(
+        ctx, 0, 1, {.slot_bytes = bytes, .force_staged = force_staged, .prefer_peer = true});
+    ninfer::StageLink up(ctx, 1, 0,
+                         {.slot_bytes = bytes, .force_staged = force_staged, .prefer_peer = true});
+    const auto expected = [&](std::size_t from, std::size_t to) {
+        if (force_staged) { return LinkTransport::StagedHost; }
+        if (ctx.peer_access(from, to)) { return LinkTransport::PeerWrite; }
+        if (ctx.peer_access(to, from)) { return LinkTransport::PeerRead; }
+        return LinkTransport::StagedHost;
+    };
+    failures += expect(down.transport() == expected(0, 1), "ordered down uses verified P2P");
+    failures += expect(up.transport() == expected(1, 0), "ordered up uses verified P2P");
+
+    ninfer::DeviceBinding root(ctx.rank(0).device);
+    ninfer::DeviceBuffer source(bytes), destination(bytes);
+    ninfer::DeviceBuffer middle;
+    {
+        ninfer::DeviceBinding peer(ctx.rank(1).device);
+        middle = ninfer::DeviceBuffer(bytes);
+    }
+    const auto from  = ctx.rank(0).stream;
+    const auto to    = ctx.rank(1).stream;
+    const auto round = [&] {
+        down.ordered_transfer(source.p, middle.p, bytes, 0, from, to);
+        up.ordered_transfer(middle.p, destination.p, bytes, 0, to, from);
+    };
+    const auto fill = [&](unsigned seed) {
+        const auto sent = pattern(bytes, seed);
+        CUDA_CHECK(cudaMemcpy(source.p, sent.data(), bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(destination.p, 0, bytes));
+        CUDA_CHECK(cudaDeviceSynchronize());
+    };
+    const auto verify = [&](unsigned seed) {
+        ctx.synchronize();
+        std::vector<std::uint8_t> got(bytes);
+        CUDA_CHECK(cudaMemcpy(got.data(), destination.p, bytes, cudaMemcpyDeviceToHost));
+        failures += expect_payload(got, pattern(bytes, seed), "ordered round trip exact bytes");
+    };
+    fill(1);
+    round();
+    verify(1);
+    cudaGraph_t graph          = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(from, cudaStreamCaptureModeThreadLocal));
+    round();
+    CUDA_CHECK(cudaStreamEndCapture(from, &graph));
+    if (ninfer::direct_link(down.transport()) && ninfer::direct_link(up.transport())) {
+        std::size_t n = 0;
+        CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &n));
+        std::vector<cudaGraphNode_t> nodes(n);
+        CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &n));
+        unsigned copies = 0;
+        for (auto node : nodes) {
+            cudaGraphNodeType type;
+            CUDA_CHECK(cudaGraphNodeGetType(node, &type));
+            if (type != cudaGraphNodeTypeMemcpy) { continue; }
+            cudaMemcpy3DParms params{};
+            CUDA_CHECK(cudaGraphMemcpyNodeGetParams(node, &params));
+            cudaPointerAttributes src{}, dst{};
+            CUDA_CHECK(cudaPointerGetAttributes(&src, params.srcPtr.ptr));
+            CUDA_CHECK(cudaPointerGetAttributes(&dst, params.dstPtr.ptr));
+            failures += expect(src.type == cudaMemoryTypeDevice &&
+                                   dst.type == cudaMemoryTypeDevice && src.device != dst.device,
+                               "P2P graph copies directly between device buffers");
+            ++copies;
+        }
+        failures += expect(copies == 2, "one direct copy in each direction");
+    }
+    CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    for (unsigned seed : {2U, 3U, 4U}) {
+        fill(seed);
+        CUDA_CHECK(cudaGraphLaunch(executable, from));
+        verify(seed);
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(executable));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    fill(5);
+    round();
+    verify(5);
+    std::cout << "ordered holder transfer: " << ninfer::link_transport_name(down.transport())
+              << " / " << ninfer::link_transport_name(up.transport()) << '\n';
+    return failures;
+}
+
 int run() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -301,6 +391,17 @@ int run() {
     failures += check_expert_exchange(ctx, false, true);
     failures += check_expert_exchange(ctx, true, true);
     if (count > 1) {
+        const int pair[2] = {0, 1};
+        {
+            ninfer::DeviceContext cards(std::span<const int>(pair, 2));
+            for (const std::size_t bytes : {std::size_t(19), std::size_t((1U << 20) + 37)}) {
+                failures += check_ordered_holder_link(cards, false, bytes);
+                failures += check_ordered_holder_link(cards, true, bytes);
+            }
+            if (!cards.peer_access(0, 1) && !cards.peer_access(1, 0)) {
+                std::cout << "SKIP: direct P2P path, no verified peer access\n";
+            }
+        }
         const int spread[4] = {0, 1, 2, 0};
         for (const std::size_t ranks : {2U, 3U, 4U}) {
             if (ranks > 2 && count < 3) { continue; }
@@ -549,13 +650,27 @@ int run_stage_link_test() {
         const auto shares = [](std::initializer_list<int> devices) {
             return ninfer::share_expert_input(std::span<const int>(devices.begin(), devices.size()));
         };
+        using ninfer::LinkTransport;
+        const auto route = ninfer::ordered_link_transport;
+        int routes       = expect(route(false, false, true, true, true) == LinkTransport::PeerWrite,
+                                  "prefer direct write when both directions work");
+        routes += expect(route(false, false, true, false, true) == LinkTransport::PeerRead,
+                         "use reverse peer access for direct read");
+        routes += expect(route(false, false, true, false, false) == LinkTransport::StagedHost,
+                         "fall back without verified peer access");
+        routes += expect(route(false, true, true, true, true) == LinkTransport::StagedHost,
+                         "force staged overrides peer transport");
+        routes += expect(route(false, false, false, true, true) == LinkTransport::StagedHost,
+                         "legacy callers retain staged protocol");
+        routes += expect(route(true, false, true, true, true) == LinkTransport::Local,
+                         "same-device link stays local");
         int failures = expect(!shares({0, 1}), "one rank on another card has a link of its own");
         failures += expect(shares({0, 1, 2}), "two cards share a download");
         failures += expect(shares({0, 1, 1}), "two ranks of one other card share a download");
         failures += expect(!shares({0, 0, 0}), "ranks of one card have links of their own");
         failures += expect(!shares({0, 0, 1}), "a rank on rank 0's card does not count");
         failures += expect(shares({0, 0, 1, 2}), "two cards share beside a rank on rank 0's card");
-        return failures + run();
+        return routes + failures + run();
     } catch (const std::exception& error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';
         return 1;

@@ -2212,8 +2212,16 @@ struct Core : Products {
         const std::size_t slot = std::exchange(holder.slot, 1 - holder.slot);
         const std::size_t in   = std::size_t(n) * hidden * sizeof(B),
                           back = std::size_t(n) * values * sizeof(B);
-        holder.down->send(x, in, slot, stream);
-        if (at) { holder.positions_link->send(at, positions_count * sizeof(int), slot, stream); }
+        // The entire exchange is ordered root -> holder -> root, including in CUDA graphs.
+        // Its caller never reuses either side's activation buffers before the round trip joins.
+        const auto root_stream = stream;
+        const auto peer_stream = holder.products->stream;
+        holder.down->ordered_transfer(x, holder.rows.p, in, slot, root_stream, peer_stream);
+        if (at) {
+            holder.positions_link->ordered_transfer(at, holder.positions.p,
+                                                    positions_count * sizeof(int), slot,
+                                                    root_stream, peer_stream);
+        }
         {
             RankBinding bind(device, std::size_t(rank));
 
@@ -2238,15 +2246,9 @@ struct Core : Products {
             } turn(*this, holder);
 
             auto* rows = static_cast<B*>(holder.rows.p);
-            holder.down->recv(rows, in, slot, stream);
-            if (at) {
-                holder.positions_link->recv(holder.positions.p, positions_count * sizeof(int), slot,
-                                            stream);
-            }
             const B* result = multiply(rows, static_cast<B*>(holder.middle.p));
-            holder.up->send(result, back, slot, stream);
+            holder.up->ordered_transfer(result, out, back, slot, stream, root_stream);
         }
-        holder.up->recv(out, back, slot, stream);
     }
 
     // What each device needs for the matrices it holds, before the experts' caches take the rest.
@@ -2288,9 +2290,10 @@ struct Core : Products {
             Holder& holder       = holders[r];
             const std::size_t in = std::max<std::size_t>(n, Executor::kMaxLogitRows) * hidden;
             holder.down          = std::make_unique<StageLink>(
-                device, 0, r, StageLinkOptions{.slot_bytes = in * sizeof(B)});
+                device, 0, r, StageLinkOptions{.slot_bytes = in * sizeof(B), .prefer_peer = true});
             holder.up = std::make_unique<StageLink>(
-                device, r, 0, StageLinkOptions{.slot_bytes = back * sizeof(B)});
+                device, r, 0,
+                StageLinkOptions{.slot_bytes = back * sizeof(B), .prefer_peer = true});
             RankBinding bind(device, r);
             Products& p        = holder.products.emplace(device.rank(r).stream, device.rank(r));
             p.handle_workspace = DeviceBuffer(8U << 20);
@@ -2306,7 +2309,8 @@ struct Core : Products {
             if (attention) {
                 holder.positions_link = std::make_unique<StageLink>(
                     device, 0, r,
-                    StageLinkOptions{.slot_bytes = kernels::projection_tokens * sizeof(int)});
+                    StageLinkOptions{.slot_bytes  = kernels::projection_tokens * sizeof(int),
+                                     .prefer_peer = true});
                 holder.positions = DeviceBuffer(kernels::projection_tokens * sizeof(int));
                 // q, k, v, index k/weights/q, attention output (each padded to 16 B words)
                 // plus the split-softmax partials for the largest narrow call.

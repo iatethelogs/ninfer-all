@@ -1,4 +1,5 @@
 #include "runtime/engine/mistral5_core.h"
+#include "core/stage_link.h"
 
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -463,6 +464,18 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                     std::size_t(dsa));
             }
             const auto mlps = std::ranges::count(ranks.mlp, int(r));
+            if (dsa || mlps || ranks.head == int(r)) {
+                const auto down =
+                    ordered_link_transport(device.same_physical_device(0, r), false, true,
+                                           device.peer_access(0, r), device.peer_access(r, 0));
+                const auto up =
+                    ordered_link_transport(device.same_physical_device(0, r), false, true,
+                                           device.peer_access(r, 0), device.peer_access(0, r));
+                publish_diagnostic(
+                    options.diagnostic_observer, DiagnosticLevel::Info,
+                    "Mistral 5: activation transport rank 0 -> %zu: %s; rank %zu -> 0: %s", r,
+                    link_transport_name(down), r, link_transport_name(up));
+            }
             if (!mlps && ranks.head != int(r)) { continue; }
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "Mistral 5: device %zu holds the MLP matrices of %zu blocks%s, for "

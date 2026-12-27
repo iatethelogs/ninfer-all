@@ -713,8 +713,12 @@ weights on an owning rank, along with the exact E4M3 KV and index rows of every 
 The three-stream residual, recurrent GDP state, routing, sampling, and MTP's BF16 attention
 cache remain on the root. The same DSA kernels run on the owner. Normalized BF16 rows and
 position cells are sent there, and the projected BF16 rows return through the existing
-graph-capturable StageLink protocol. That protocol stages through pinned host memory between
-physical devices even when BAR1 peer access is available; this branch does not change it.
+graph-capturable StageLink protocol. The ordered holder round trip uses a single direct GPU
+copy into the destination activation buffer whenever DeviceContext's BAR1 peer probe has
+confirmed access, preferring a peer write (or a peer read if only the reverse direction works).
+No pinned host slot or extra device staging copy is allocated for those links. Without verified
+peer access, the original pinned-host fallback is used. The existing expert-parallel transport
+is unchanged; this option concerns root/holder activation and position transfers.
 There is no KV transfer per decode step or extra quantization of cached rows.
 
 Placement uses the available VRAM of each rank and charges both full slot caches and a peer
@@ -758,7 +762,8 @@ build-sm86/apps/ninfer-serve "$model" --host 127.0.0.1 --port 8081 \
 ```
 
 Keep `--expert-cache-mib` unset for elastic expert storage. The log names each remote
-attention owner. The two requested slots account for 5.125 GiB of target FP8 rows
+attention owner and each direction's activation transport (P2P write, P2P read or pinned host).
+The two requested slots account for 5.125 GiB of target FP8 rows
 (8 × 656 bytes × 1,048,576 positions), plus 1.25 GiB for MTP's existing BF16 rows if enabled,
 recurrent states, workspaces, matrices and expert banks. This is a byte calculation, not a
 measurement of VRAM usage or a claim that the five-card server has passed startup. A smaller
@@ -770,7 +775,7 @@ not fit, so compare a common shorter context separately.
 #### Qualification
 
 ```bash
-ctest --test-dir build-sm86 -R ninfer_mistral5_attention_placement_test --output-on-failure
+ctest --test-dir build-sm86 -R 'ninfer_mistral5_attention_placement_test|ninfer_multi_gpu_test' --output-on-failure
 export NINFER_MISTRAL5_ARTIFACT="$model"
 export NINFER_MISTRAL5_DEVICES=0,1,2,3,4
 ctest --test-dir build-sm86 -R 'ninfer_mistral5_distributed_attention_.*real_test' -V
