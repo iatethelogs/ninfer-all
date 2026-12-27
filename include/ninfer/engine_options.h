@@ -736,8 +736,8 @@ struct EngineOptions {
     // With expert parallelism over Gemma 4, Flint or Inkling 2, which routed experts each device
     // holds (ExpertPlacement).
     ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
-    // With tensor parallelism over a Qwen3.5-core model, how the devices divide each
-    // full-attention layer (TensorAttention).
+    // Qwen3.5 divides individual full-attention layers; Mistral 5 can place whole
+    // target attention layers and their FP8 caches under host/disk expert parallelism.
     TensorAttention tensor_attention = TensorAttention::Heads;
     // With tensor parallelism over a Qwen3.5-core model or Qwen3.8-Flash-Next, how the devices
     // exchange their partial sums (TensorParallelTransport).

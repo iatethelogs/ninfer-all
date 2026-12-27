@@ -1016,6 +1016,15 @@ int run_tests() {
                              "--tensor-parallel", "--tensor-attention", "positions"})
                               .tensor_attention == ninfer::TensorAttention::Positions,
                       "--tensor-attention did not reach the options");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
+                             "--tensor-parallel", "--tensor-attention", "layers"})
+                              .tensor_attention == ninfer::TensorAttention::Layers,
+                      "--tensor-attention layers did not reach the options");
+    failures += check(rejects([&] {
+                          (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                       "--tensor-attention", "layers"});
+                      }),
+                      "--tensor-attention layers without --tensor-parallel was accepted");
     failures += check(rejects([&] {
                           (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
                                        "--tensor-attention", "positions"});

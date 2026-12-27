@@ -323,7 +323,11 @@ EngineOptions with_family_attention(EngineOptions options) {
                                         "from --loop-cd-omega");
         }
     }
-    if ((options.tensor_attention != TensorAttention::Heads || options.invariant_attention) &&
+    if (options.tensor_attention == TensorAttention::Layers &&
+        !runtime::is_mistral5_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--tensor-attention layers requires a Mistral 5 artifact");
+    }
+    if ((options.tensor_attention == TensorAttention::Positions || options.invariant_attention) &&
         own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
             "--tensor-attention and --invariant-attention apply to Qwen3_5ForCausalLM and "

@@ -42,3 +42,16 @@ ninfer_add_test(ninfer_mistral5_prompt_span_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prompt_span_real.cpp"
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_mistral5_prompt_span_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_mistral5_attention_placement_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attention_placement.cpp")
+
+ninfer_add_test(ninfer_mistral5_distributed_attention_real_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_distributed_attention_real.cpp"
+  LIBRARIES ninfer::engine ninfer::json)
+set_tests_properties(ninfer_mistral5_distributed_attention_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_mistral5_distributed_attention_slots_real_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_distributed_attention_slots_real.cpp"
+  LIBRARIES ninfer_engine ninfer_model_runtime ninfer_core ninfer::json)
+set_tests_properties(ninfer_mistral5_distributed_attention_slots_real_test PROPERTIES SKIP_RETURN_CODE 77)

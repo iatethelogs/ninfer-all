@@ -38,19 +38,22 @@ inline std::vector<double> parse_tensor_split(std::string_view text) {
     return weights;
 }
 
-// "heads" or "positions" (--tensor-attention).
+// "heads", "positions" or "layers" (--tensor-attention).
 inline TensorAttention parse_tensor_attention(std::string_view text) {
     if (text == "heads") { return TensorAttention::Heads; }
     if (text == "positions") { return TensorAttention::Positions; }
-    throw std::invalid_argument("--tensor-attention must be heads or positions");
+    if (text == "layers") { return TensorAttention::Layers; }
+    throw std::invalid_argument("--tensor-attention must be heads, positions or layers");
 }
 
 inline constexpr std::string_view kTensorAttentionHelp =
-    "  --tensor-attention heads|positions  with --tensor-parallel, divide each\n"
+    "  --tensor-attention heads|positions|layers  with --tensor-parallel, divide each\n"
     "                                attention layer by KV heads (default; devices\n"
     "                                past the KV heads hold none), or by cache pages:\n"
     "                                every device holds every head of its pages and\n"
-    "                                the devices merge their partial outputs\n";
+    "                                the devices merge their partial outputs\n"
+    "                                (Qwen3.5); layers moves whole Mistral 5\n"
+    "                                attention layers and FP8 KV with host/disk experts\n";
 
 // "contiguous" or "hot" (--expert-placement).
 inline ExpertPlacement parse_expert_placement(std::string_view text) {
@@ -124,7 +127,7 @@ inline void check_tensor_split(const std::vector<double>& weights, std::size_t d
 }
 
 inline void check_tensor_attention(TensorAttention mode, bool tensor_parallel) {
-    if (mode == TensorAttention::Positions && !tensor_parallel) {
+    if (mode != TensorAttention::Heads && !tensor_parallel) {
         throw OptionConflict({"tensor-attention", "tensor-parallel"},
                              "--tensor-attention needs --tensor-parallel");
     }

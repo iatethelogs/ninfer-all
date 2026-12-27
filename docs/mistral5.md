@@ -704,6 +704,93 @@ answers (128 new tokens, one run each):
 | default (even) | 152.7 | 139.9 |
 | `1,4` | 155.6 | 150.5 |
 
+### Distributed attention
+
+The experimental branch's opt-in `--tensor-attention layers` adds whole-layer placement to host
+or disk expert parallelism. Nano has one KV head per DSA layer: a head split cannot spread
+that layer's cache and indexer. The loader places a whole target DSA's Q/K/V/output and indexer
+weights on an owning rank, along with the exact E4M3 KV and index rows of every sequence.
+The three-stream residual, recurrent GDP state, routing, sampling, and MTP's BF16 attention
+cache remain on the root. The same DSA kernels run on the owner. Normalized BF16 rows and
+position cells are sent there, and the projected BF16 rows return through the existing
+graph-capturable StageLink protocol. That protocol stages through pinned host memory between
+physical devices even when BAR1 peer access is available; this branch does not change it.
+There is no KV transfer per decode step or extra quantization of cached rows.
+
+Placement uses the available VRAM of each rank and charges both full slot caches and a peer
+workspace before placing the remaining MLP/head weights. The exact planner is also checked after
+workspace allocation on each rank. Physical VMM backing grows independently on each rank
+beside its own elastic expert cache. Reset returns its granules to that same rank; context
+images retain their existing logical layer order so they can be transferred across placement
+changes. The option fails startup when the requested slots cannot fit instead of publishing a
+smaller shared-context budget. Explicit fixed expert caches reserve all slot KV up front.
+Sealed and shared-page KV modes are not supported with this option; the existing default stays
+unchanged.
+
+#### Build and run on five Ampere cards
+
+Use the [native Linux build instructions](build-linux.md) with a CUDA Toolkit compatible with
+the installed driver (12.8 or newer). Do not install a different driver, alter peer mappings,
+or replace the deployed binary. Once the branch is published, use a separate checkout and build directory:
+
+```bash
+git clone --branch mistral5-distributed-attention https://github.com/iatethelogs/ninfer-all.git ninfer-distributed
+cd ninfer-distributed
+scripts/fetch-media-sources.sh
+cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=ON \
+  -DNINFER_BUILD_BENCHMARKS=OFF
+cmake --build build-sm86 --parallel 2
+```
+
+With the five GPUs otherwise idle, use the existing converted Nano MXFP4 artifact. For a
+64 GiB host, the example caps pinned and locked expert RAM separately (32 GiB and 8 GiB),
+disables host-prefix retention, and leaves room for staging and the operating system.
+Adjust the RAM caps to the actual cgroup/host availability; they are not total RSS limits.
+
+```bash
+model=/absolute/path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer
+build-sm86/apps/ninfer-serve "$model" --host 127.0.0.1 --port 8081 \
+  --devices 0,1,2,3,4 --tensor-parallel --tensor-attention layers \
+  --expert-residency host --expert-host-mib 32768 --expert-locked-mib 8192 \
+  --host-cache-mib 0 --kv-dtype fp8 --max-context 524288 --max-concurrency 2 \
+  --prefill-chunk 4096 --cuda-graph
+```
+
+Keep `--expert-cache-mib` unset for elastic expert storage. The log names each remote
+attention owner. The two requested slots account for 5.125 GiB of target FP8 rows
+(8 × 656 bytes × 1,048,576 positions), plus 1.25 GiB for MTP's existing BF16 rows if enabled,
+recurrent states, workspaces, matrices and expert banks. This is a byte calculation, not a
+measurement of VRAM usage or a claim that the five-card server has passed startup. A smaller
+`--prefill-chunk` reduces workspace at the expense of prompt throughput. If comparing
+performance, hold the expert split, host limits, prefill chunk, sampling, speculative settings,
+input token counts, and GPU clocks constant. On the existing build, two full long contexts may
+not fit, so compare a common shorter context separately.
+
+#### Qualification
+
+```bash
+ctest --test-dir build-sm86 -R ninfer_mistral5_attention_placement_test --output-on-failure
+export NINFER_MISTRAL5_ARTIFACT="$model"
+export NINFER_MISTRAL5_DEVICES=0,1,2,3,4
+ctest --test-dir build-sm86 -R 'ninfer_mistral5_distributed_attention_.*real_test' -V
+# Optional MTP and rejected-draft coverage:
+NINFER_MISTRAL5_TEST_MTP=1 ctest --test-dir build-sm86 \
+  -R 'ninfer_mistral5_distributed_attention_.*real_test' -V
+# Full allocation AND two live 524288-position slots (very expensive prefill):
+NINFER_MISTRAL5_LONG_CONTEXT=1 ctest --test-dir build-sm86 \
+  -R ninfer_mistral5_distributed_attention_slots_real_test -V
+```
+
+The host-only test checks the placement and disjoint cache offsets for five devices. The
+short Engine test compares greedy outputs, repeated and altered neighbouring sequences,
+eager versus graph execution and matched wall/phase timings. The slots test checks actual
+remote allocations and per-slot growth and reclamation, image save/restore, graph decode,
+and rollback after a rejected draft. Its full-context mode explicitly retains both histories until
+a batched decode has reached the context ceiling. GPU tests are opt-in and need a real artifact
+and free GPUs; timings and correctness on CMP 90HX still need execution. No measured
+throughput regression or improvement is claimed.
+
 ## Prefix reuse
 
 Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken

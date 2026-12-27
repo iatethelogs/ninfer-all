@@ -102,6 +102,14 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("Mistral 5 uses NoPE with 1 to 1048576 positions");
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
+    const bool distribute               = options.tensor_attention == TensorAttention::Layers;
+    if (distribute &&
+        (!options.tensor_parallel || options.expert_residency == ExpertResidency::Device ||
+         form != KvForm::Exact || options.kv_page_budget_mib)) {
+        throw std::invalid_argument(
+            "Mistral 5: --tensor-attention layers requires --tensor-parallel, "
+            "host or disk experts, --kv-dtype fp8 and no --kv-page-budget");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument(
@@ -164,10 +172,11 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         // may share the room of one (Options::share_context).
         const std::uint64_t context =
             (attention * row + (mtp ? row_layout(KvForm::Bf16).bytes : 0)) * options.max_context;
+        // The opt-in layer placement plans a full FP8 allocation for every requested slot.
         const std::uint64_t caches =
-            (options.kv_page_budget_mib   ? std::uint64_t(options.kv_page_budget_mib) << 20
-             : options.expert_cache_bytes ? options.max_concurrency * context
-                                          : context) +
+            (options.kv_page_budget_mib ? std::uint64_t(options.kv_page_budget_mib) << 20
+             : (options.expert_cache_bytes || distribute) ? options.max_concurrency * context
+                                                          : context) +
             options.expert_cache_bytes.value_or(0);
         // Every sequence's recurrent state, its checkpoint and the one a banned word returns to,
         // the branches' and a verification's.
@@ -196,13 +205,18 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                             : shares[0] / std::accumulate(shares.begin(),
                                                                           shares.end(), 0.0);
         const std::uint64_t recurrent = states * recurrent_state_bytes(reader, mtp);
-        ranks = place_matrices(reader, held, rank_free_bytes(device), caches + recurrent + vision,
-                               share);
+        ranks                             = place_matrices(
+            reader, held, rank_free_bytes(device), caches + recurrent + vision, share,
+            distribute ? std::uint64_t(row) * options.max_context * options.max_concurrency : 0);
         // Flash's drafts do not pay where its first device is this short of memory: over two RTX
         // 4090, experts in host memory, without drafts and with two, prompts of 57,000 tokens took
         // 44.6 and 76.5 s (the MTP block takes the room of their spans), those of 3,700 6.5 and
         // 6.8 s, and replies ran at 12.0 to 12.7 and 11.5 to 13.3 tok/s. The Engine starts again
         // without the drafts it chose.
+        if (distribute && std::ranges::none_of(ranks.attention, [](int r) { return r != 0; })) {
+            throw DeviceMemoryExhausted(
+                "Mistral 5: no peer has room for a complete attention layer and its KV");
+        }
         if (mtp && options.speculative.automatic && ranks.moved() &&
             reader.directory().component("text").config.at("dim") == Flash::hidden) {
             throw DeviceMemoryExhausted("the first device lacks the memory for Flash's matrices");
@@ -441,6 +455,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                                    "on that device"
                                                  : ", each device's on that device");
         for (std::size_t r = 1; r < device.size(); ++r) {
+            const auto dsa = std::ranges::count(ranks.attention, int(r));
+            if (dsa) {
+                publish_diagnostic(
+                    options.diagnostic_observer, DiagnosticLevel::Info,
+                    "Mistral 5: device %zu holds %zu target attention layers and their FP8 KV", r,
+                    std::size_t(dsa));
+            }
             const auto mlps = std::ranges::count(ranks.mlp, int(r));
             if (!mlps && ranks.head != int(r)) { continue; }
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
