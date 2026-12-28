@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -76,6 +77,42 @@ EngineOptions options_for(const char* artifact, const std::vector<int>& gpus, Te
     return options;
 }
 
+// Protocol-neutral stable output commits include tokens whose UTF-8 bytes
+// have not yet been published. Unlike SSE deltas these timings are independent
+// of text filtering, network buffering and client scheduling.
+struct TimingSink : OutputSink {
+    std::vector<GenerationTimingObservation> observations;
+    void start(GenerationStart) override {}
+    void progress(PromptProgress) override {}
+    void timing(GenerationTimingObservation t) override { observations.push_back(t); }
+    void publish(OutputDelta) override {}
+
+    nlohmann::json statistics(std::uint32_t output, bool mtp) const {
+        require(observations.size() >= 2, "too few stable output commits");
+        std::vector<double> gaps;
+        bool per_token = observations.front().generated_tokens == 1;
+        auto a = observations.front();
+        for (std::size_t i = 1; i < observations.size(); ++i) {
+            const auto& b = observations[i];
+            require(b.generated_tokens >= a.generated_tokens &&
+                        b.generation_elapsed_ns >= a.generation_elapsed_ns,
+                    "live observations not monotonic");
+            if (b.generated_tokens == a.generated_tokens) { continue; }
+            per_token &= b.generated_tokens == a.generated_tokens + 1;
+            gaps.push_back(double(b.generation_elapsed_ns - a.generation_elapsed_ns) / 1e6);
+            a = b;
+        }
+        require(observations.back().generated_tokens == output && !gaps.empty(),
+                "output commit coverage incomplete");
+        require(mtp || per_token, "plain decode did not observe every token");
+        std::ranges::sort(gaps);
+        const auto p95 = std::size_t(std::ceil(.95 * gaps.size())) - 1;
+        return {{"commit_gap_p95_ms", gaps[p95]}, {"commit_gap_max_ms", gaps.back()},
+                {"commit_gap_samples", gaps.size()}, {"every_token_observed", per_token},
+                {"first_token_ms", double(observations.front().prompt_elapsed_ns) / 1e6}};
+    }
+};
+
 Replies group(Engine& engine, const std::string& scenario, const Tokens& a, const Tokens& b,
               std::uint32_t output) {
     RequestOptions req;
@@ -84,15 +121,20 @@ Replies group(Engine& engine, const std::string& scenario, const Tokens& a, cons
     req.execution.allow_prefix_reuse      = false;
     req.stop.include_model_defaults       = false;
     req.output.raw                        = true;
+    const bool latency = std::getenv("NINFER_MISTRAL5_TEST_LATENCY") != nullptr;
     std::vector<GenerationSubmission> jobs;
     for (const Tokens* tokens : {&a, &b}) {
-        jobs.push_back({.prompt = engine.prepare_tokens(*tokens, false), .options = req});
+        jobs.push_back({.prompt = engine.prepare_tokens(*tokens, false), .options = req,
+                        .consumer_mode = latency ? OutputConsumerMode::Streaming
+                                                 : OutputConsumerMode::Aggregate,
+                        .observation = {.phase_timings = latency, .live_timings = latency}});
     }
     const auto before = Clock::now();
     auto handles      = engine.submit_group(std::move(jobs));
     Replies replies;
     for (auto& h : handles) {
-        auto result = h.wait();
+        TimingSink sink;
+        auto result = h.wait(latency ? &sink : nullptr);
         require(result.generated_token_ids.size() == output &&
                     result.finish_reason == FinishReason::OutputLimit,
                 "output did not reach requested length");
@@ -102,16 +144,18 @@ Replies group(Engine& engine, const std::string& scenario, const Tokens& a, cons
             require(result.speculative.rounds > 0, "MTP qualification did not execute a round");
         }
         const auto& t = result.timings;
-        std::cout << nlohmann::json{{"scenario", scenario},
+        auto report = nlohmann::json{{"scenario", scenario},
                                     {"slot", replies.size()},
                                     {"prefill_seconds", t.prefill_seconds},
                                     {"first_token_seconds", t.first_token_seconds},
                                     {"decode_seconds", t.decode_seconds},
                                     {"total_seconds", t.total_seconds},
                                     {"generated", output},
-                                    {"mtp_rounds", result.speculative.rounds}}
-                         .dump()
-                  << '\n';
+                                    {"mtp_rounds", result.speculative.rounds}};
+        if (latency) {
+            report.update(sink.statistics(output, result.speculative.rounds > 0));
+        }
+        std::cout << report.dump() << '\n';
         replies.push_back(std::move(result.generated_token_ids));
     }
     const auto elapsed = std::chrono::duration<double>(Clock::now() - before).count();
@@ -185,7 +229,45 @@ int main() {
     try {
         const auto gpus = devices(list);
         const bool balanced = std::getenv("NINFER_MISTRAL5_TEST_BALANCED");
-        if (std::getenv("NINFER_MISTRAL5_LONG_CONTEXT")) {
+        if (std::getenv("NINFER_MISTRAL5_TEST_LATENCY")) {
+            const char* mode_env = std::getenv("NINFER_MISTRAL5_TEST_LATENCY_MODE");
+            const std::string mode = mode_env ? mode_env : "layers";
+            require(mode == "heads" || mode == "layers" || mode == "balanced",
+                    "unknown latency test mode");
+            const auto attention = mode == "heads" ? TensorAttention::Heads
+                : mode == "layers" ? TensorAttention::Layers : TensorAttention::BalancedLayers;
+            std::uint32_t context = mode == "heads" ? 262144 : 524288, output = 512;
+            if (const char* n = std::getenv("NINFER_MISTRAL5_TEST_LATENCY_CONTEXT")) {
+                context = std::uint32_t(std::stoul(n));
+            }
+            if (const char* n = std::getenv("NINFER_MISTRAL5_TEST_LATENCY_OUTPUT")) {
+                output = std::uint32_t(std::stoul(n));
+            }
+            auto options = options_for(artifact, gpus, attention, true, context);
+            if (!std::getenv("NINFER_MISTRAL5_TEST_CHUNK")) { options.prefill_chunk = 8192; }
+            if (const char* budget = std::getenv("NINFER_MISTRAL5_TEST_STALL_BUDGET_MS")) {
+                const std::string value(budget);
+                options.prefill_stall_budget_ms = value == "round" ? 0 : std::uint32_t(std::stoul(value));
+                options.prefill_stall_round_budget = value == "round";
+            }
+            std::vector<std::uint32_t> lengths{20480, 65536, 204800};
+            if (const char* sizes = std::getenv("NINFER_MISTRAL5_TEST_LATENCY_SIZES")) {
+                lengths.clear();
+                std::stringstream in(sizes);
+                for (std::string value; std::getline(in, value, ',');) {
+                    lengths.push_back(std::uint32_t(std::stoul(value)));
+                }
+            }
+            require(output >= 2 && output < context && !lengths.empty(), "invalid latency geometry");
+            Engine engine(options);
+            confirm_capacity(engine, context, attention != TensorAttention::Heads);
+            for (const auto size : lengths) {
+                require(size > 0 && size <= context - output, "latency prompt outside context");
+                group(engine, "latency-" + mode + "-" + std::to_string(size),
+                      prompt(size, 17), prompt(size, 91), output);
+            }
+            require(!engine.has_failed(), "latency engine failed");
+        } else if (std::getenv("NINFER_MISTRAL5_LONG_CONTEXT")) {
             constexpr std::uint32_t context = 524288, output = 32;
             Engine engine(
                 options_for(artifact, gpus,

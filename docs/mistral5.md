@@ -740,7 +740,7 @@ smaller shared-context budget. Explicit fixed expert caches reserve all slot KV 
 The mode requires distinct physical GPUs, exact FP8 target rows, and host/disk experts.
 Sealed/shared-page KV is rejected rather than silently mixing arithmetic or shortening a
 context. Exact prefill is the default. V3 and V4 also support the existing lossy `--fast-prefill`
-algorithm on relocated DSA/GDP mixers; see [prefill optimization](mistral5-prefill-v3.md) and [V4 review](mistral5-prefill-v4.md).
+algorithm on relocated DSA/GDP mixers; see [prefill optimization](mistral5-prefill-v3.md), [V4 review](mistral5-prefill-v4.md), and [V5 optimization](mistral5-prefill-v5.md).
 The existing heads mode stays available.
 
 #### Balanced mixer placement

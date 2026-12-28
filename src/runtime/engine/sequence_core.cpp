@@ -5,6 +5,7 @@
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
 #include "runtime/engine/prefill_policy.h"
+#include "runtime/engine/prefill_pacing.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -238,6 +239,7 @@ struct SequenceCore<Instance>::Request {
     Clock::time_point admitted, prefill_start, prefill_end, first_token, last_token;
     // The prompt tokens and the prompt time the stats hold so far (count_prefill).
     std::uint32_t prefill_counted = 0;
+    std::uint32_t prefill_skips = 0;
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative;
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
@@ -366,6 +368,16 @@ struct SequenceCore<Instance>::Impl {
     static constexpr std::uint32_t kMinSharedPiece = 64;
     std::uint32_t decode_run                = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
+    // Adaptive mixed work applies to the Mistral 5 SequenceCore. The other
+    // SequenceCore families retain their existing prompt-scheduling contract.
+    const bool explicit_decode_rounds;
+    PrefillPacing pacing;
+    // Worker-local limit for the entire next prompt pass (including packed pieces
+    // and branch reads), not a change to executor allocation or cache geometry.
+    std::uint32_t prefill_limit = 0;
+    std::uint32_t prefill_work = 0;
+    std::uint32_t prefill_prefix = 0;
+
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
@@ -422,7 +434,12 @@ struct SequenceCore<Instance>::Impl {
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
-                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)),
+          explicit_decode_rounds(options.decode_rounds_per_prefill != 0),
+          pacing(PrefillPacing::observed_spans(
+              std::is_same_v<Instance, Mistral5Instance> ? options.prefill_stall_budget_ms : 0,
+              std::is_same_v<Instance, Mistral5Instance> &&
+                  options.prefill_stall_round_budget.value_or(false))) {
         if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
@@ -1399,7 +1416,8 @@ struct SequenceCore<Instance>::Impl {
     // long one; ties go to the earlier request.
     static bool prefills_before(const Request& a, const Request& b) {
         const auto priority = [](const Request& r) {
-            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id);
+            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id,
+                                           r.prefill_skips);
         };
         return priority(a) < priority(b);
     }
@@ -1408,32 +1426,90 @@ struct SequenceCore<Instance>::Impl {
     // request waits for its grammar mask).
     bool step() {
         std::shared_ptr<Request> prefilling;
-        bool decoding = false;
+        bool decoding = false, active_decoder = false;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
             if (slot.request->decoding) {
+                active_decoder = true;
                 // A request runs a decode step unless its kept logits still wait for their mask.
-                decoding = decoding || !slot.request->awaiting_sample || mask_ready(*slot.request);
+                decoding = decoding || !slot.request->awaiting_sample || mask_ready(*slot.request) ||
+                           (pacing.enabled() &&
+                            slot.request->cancelled.load(std::memory_order_acquire));
             } else if (!prefilling || prefills_before(*slot.request, *prefilling)) {
                 prefilling = slot.request;
             }
         }
-        if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
+        // Keep the cap even while a decoder waits for a grammar mask: it may be runnable
+        // by the next worker boundary. No cap applies if a prompt is alone.
+        prefill_limit = 0;
+        const bool mixed = pacing.enabled() && prefilling && active_decoder;
+        if (mixed) {
+            const auto planned = instance.executor->options().prefill_chunk;
+            prefill_limit = pacing.step_cap(prefilling->prefilled + prefilling->branch_fed, planned);
+            if (!prefill_limit) { prefill_limit = planned; }
+        } else if (pacing.enabled()) {
+            pacing.reset_credit();
             decode_run = 0;
+        }
+        if (prefilling && (!decoding ||
+                           (mixed && !explicit_decode_rounds
+                                ? pacing.prefill_due(decode_run)
+                                : decode_run >= decode_rounds_before(*prefilling)))) {
+            decode_run = 0;
+            pacing.reset_credit();
+            prefill_work = 0;
+            prefill_prefix = 0;
+            if (pacing.enabled()) {
+                for (const Slot& slot : slots) {
+                    if (slot.request && !slot.request->decoding &&
+                        slot.request->prefill_skips != UINT32_MAX) {
+                        ++slot.request->prefill_skips;
+                    }
+                }
+            }
+            const auto start = Clock::now();
             try {
                 shared_prefill_step(prefilling);
+                if (mixed && prefill_work) {
+                    pacing.step_done(prefill_prefix, prefill_work, elapsed_ns(start, Clock::now()));
+                }
             } catch (...) { fail(prefilling, std::current_exception()); }
+            prefill_limit = 0;
             return true;
         }
+        prefill_limit = 0;
         if (!decoding) { return false; }
         decode_run += decode_run != UINT32_MAX;
+        const auto start = Clock::now();
         decode_step();
+        if (pacing.enabled()) { pacing.round_done(elapsed_ns(start, Clock::now()), mixed); }
         return true;
+    }
+
+    // Fence mixed prompt work before publishing its logical progress. Without a
+    // fence a non-final step may return while GPU work is queued in front of
+    // decode, and its host timing underestimates the stall. The head stream
+    // joins the peer computation and transfers; failures are handled while
+    // the participating requests still own their slots.
+    void settle_paced_prefill() {
+        if (!prefill_limit) { return; }
+        auto& executor = *instance.executor;
+        CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
+        executor.check_experts();
+    }
+
+    // Account real tokens, after reuse has chosen the effective suffix, rather than a
+    // nominal span (which might be cut by a checkpoint, branches or an executor split).
+    void note_prefill_work(Request& r, std::uint32_t tokens, std::uint32_t prefix) {
+        if (!pacing.enabled()) { return; }
+        r.prefill_skips = 0;
+        prefill_work += tokens;
+        prefill_prefix = std::max(prefill_prefix, prefix);
     }
 
     // The prompt tokens the request's next prefill step computes: with host or disk experts the
     // device cache lacks, a span of several chunks (Executor::prompt_step).
-    [[nodiscard]] std::uint32_t prefill_step_tokens(const Request& r) const {
+    [[nodiscard]] std::uint32_t planned_prefill_step_tokens(const Request& r) const {
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         if (r.branches && r.prefilled == prompt_n) {
             const std::size_t left =
@@ -1442,9 +1518,36 @@ struct SequenceCore<Instance>::Impl {
                 std::min<std::size_t>(left, instance.executor->options().prefill_chunk));
         }
         // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
-        if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
+        if (r.scores_prompt) {
+            return std::min(prompt_scores->columns(), prompt_n - r.prefilled);
+        }
         std::uint32_t until = prefill_state_at(r);
         return std::min(instance.executor->prompt_step(), until - r.prefilled);
+    }
+
+    [[nodiscard]] std::uint32_t paced_prompt_room(const Request& r, std::uint32_t planned) const {
+        // An opportunistic prefix-cache hit may advance a request after step()
+        // chose the worker-wide cap. Never increase that cap; reconsider only
+        // the newly known context depth for this request.
+        if (prefill_limit) {
+            planned = std::min(planned, prefill_limit);
+            const auto cap = pacing.step_cap(r.prefilled + r.branch_fed, planned);
+            if (cap) { planned = cap; }
+        }
+        return planned;
+    }
+
+    [[nodiscard]] std::uint32_t prefill_step_tokens(const Request& r) const {
+        return paced_prompt_room(r, planned_prefill_step_tokens(r));
+    }
+
+    void note_prefill_cut(const Request& r, std::uint32_t actual) {
+        if (!prefill_limit) { return; }
+        const auto planned = planned_prefill_step_tokens(r);
+        if (planned <= actual) { return; }
+        std::lock_guard lock(stats_mutex);
+        ++stats.paced_prefill_steps;
+        stats.paced_prefill_deferred_tokens += planned - actual;
     }
 
     // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).
@@ -1804,14 +1907,18 @@ struct SequenceCore<Instance>::Impl {
         // beside it: the sequence keeps the chunk's rows and the branches run from its end.
         std::vector<TokenId> branch_tokens;
         std::vector<std::uint32_t> lengths;
-        if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
-            next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
+        const std::uint32_t room = paced_prompt_room(r, executor.options().prefill_chunk);
+        if (r.branches && r.prefilled + n == prompt_n && n < room) {
+            next_branches(r, room - n, branch_tokens, lengths);
         }
+        note_prefill_cut(r, n);
+        note_prefill_work(r, n + static_cast<std::uint32_t>(branch_tokens.size()), r.prefilled);
         if (r.scores_prompt) {
             // Every token of a scored prompt's step leaves its logits; the last one's at the
             // prompt's end draw the first token as an ordinary prompt's single column does.
             executor.forward(r.slot, chunk, n, 0);
             NINFER_CUDA_STAGE("prefill");
+            settle_paced_prefill();
             score_prompt(r, n);
             end_prefill(request, n, n - 1, n);
             return;
@@ -1825,6 +1932,7 @@ struct SequenceCore<Instance>::Impl {
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
+        settle_paced_prefill();
         end_prefill(request, n, 0, 1, lengths);
     }
 
@@ -1873,7 +1981,7 @@ struct SequenceCore<Instance>::Impl {
         }
         const std::optional<std::uint32_t> lead_n = begin_prefill(lead);
         if (!lead_n) { return; }
-        const std::uint32_t chunk = executor.options().prefill_chunk;
+        const std::uint32_t chunk = paced_prompt_room(*lead, executor.options().prefill_chunk);
         // A span of several chunks runs alone.
         if (*lead_n > chunk) {
             feed_prompt(lead, *lead_n);
@@ -1943,8 +2051,13 @@ struct SequenceCore<Instance>::Impl {
                  .logits   = ends});
             columns.push_back(ends ? rows++ : 0);
         }
+        for (const Packed& p : packed) {
+            note_prefill_cut(*p.request, p.tokens);
+            note_prefill_work(*p.request, p.tokens, p.request->prefilled);
+        }
         try {
             executor.forward_pieces(pieces);
+            settle_paced_prefill();
         } catch (...) {
             const std::exception_ptr error = std::current_exception();
             for (std::size_t i = 1; i < packed.size(); ++i) { fail(packed[i].request, error); }
@@ -1983,19 +2096,24 @@ struct SequenceCore<Instance>::Impl {
         r.prefilled += n;
         r.progress = Clock::now();
         count_prefill(r, r.prefilled - r.reused, r.progress);
-        if (reuse_prefixes && r.reusable &&
-            std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
+        const bool shared_capture = reuse_prefixes && r.reusable &&
+            std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled);
+        const bool private_capture = reuse_prefixes && r.reusable && r.prefilled == r.anchor_at;
+        if (shared_capture) {
             store_image(r.slot, slot.fed, slot.media, nullptr,
                         r.prefilled == r.checkpoint_at || r.prefilled == r.departure_at
                             ? PrefixReusePath::PrivateLongAnchor
                             : PrefixReusePath::SharedStablePrefix);
         }
-        if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
+        if (private_capture) {
             executor.snapshot(r.slot, slot.snapshot);
             slot.anchor_path  = anchor_path(r);
             slot.anchor       = slot.fed;
             slot.anchor_media = slot.media;
         }
+        // Prefix capture may queue additional transfers after the prompt
+        // fence; include them in measured mixed-step service, too.
+        if (shared_capture || private_capture) { settle_paced_prefill(); }
         if (r.observation.prompt_progress) {
             CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
             executor.check_experts();
@@ -2030,7 +2148,7 @@ struct SequenceCore<Instance>::Impl {
         // Branches that fit a prompt chunk run in shared passes, which leave the sequence at the
         // prompt's end (branch_pass); a longer one runs alone, chunk by chunk, from the snapshot
         // it leaves at the prompt's end.
-        const std::size_t room = std::min<std::size_t>(executor.options().prefill_chunk,
+        const std::size_t room = std::min<std::size_t>(paced_prompt_room(r, executor.options().prefill_chunk),
                                                        executor.options().max_context - prompt_n);
         if (r.branch_fed == 0 && branch.tokens.size() <= room) {
             if (slot.fed != r.prompt_tokens) {
@@ -2065,8 +2183,11 @@ struct SequenceCore<Instance>::Impl {
         }
         const std::uint32_t n = prefill_step_tokens(r);
         const auto chunk      = std::span<const TokenId>(branch.tokens).subspan(r.branch_fed, n);
+        note_prefill_cut(r, n);
+        note_prefill_work(r, n, prompt_n + r.branch_fed);
         executor.forward(r.slot, chunk, r.branch_fed + n < branch.tokens.size() ? 0U : 1U);
         NINFER_CUDA_STAGE("prefill");
+        settle_paced_prefill();
         slot.fed.insert(slot.fed.end(), chunk.begin(), chunk.end());
         r.branch_fed += n;
         r.progress = Clock::now();
@@ -2113,8 +2234,11 @@ struct SequenceCore<Instance>::Impl {
         auto& executor = *instance.executor;
         std::vector<TokenId> tokens;
         std::vector<std::uint32_t> lengths;
-        next_branches(r, executor.options().prefill_chunk, tokens, lengths);
+        next_branches(r, paced_prompt_room(r, executor.options().prefill_chunk), tokens, lengths);
+        note_prefill_work(r, static_cast<std::uint32_t>(tokens.size()),
+                          static_cast<std::uint32_t>(r.prompt_tokens.size()));
         executor.forward_branches(r.slot, tokens, lengths);
+        settle_paced_prefill();
         r.progress = Clock::now();
         read_branches(request, lengths);
     }

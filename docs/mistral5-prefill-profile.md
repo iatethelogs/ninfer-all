@@ -49,3 +49,10 @@ context size that all modes can allocate, and compare `auto` against `host` tran
 Check exact versus fast-prefill separately at the same chunk length, and then vary the
 chunk length with precision and placement fixed. Full two-slot long-context operation is
 a separate qualification test. Keep profiling disabled for the final matched throughput run.
+
+V5 also reports `moe_direct_combine` (fused peer-result sum) and marks
+fit-aware preflight splits with `reason=budget`. With direct-combine, wide calls
+omit `moe_pack`; the input is written directly into the stable send allocation.
+Compare parallel dispatch using each rank's delivery statistics and completed
+span wall time rather than summing overlapping stream events. See
+[V5 performance and scheduling](mistral5-prefill-v5.md).

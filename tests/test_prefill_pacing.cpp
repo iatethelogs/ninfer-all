@@ -38,6 +38,120 @@ int main() {
     int failures = 0;
     const ContextMachineCostModel model = costs();
 
+    // Mistral's synchronized mixed-step controller does not inherit the cost
+    // of a wide solo span. A first probe is small, a fast observation grows
+    // the next step conservatively, and a slow one cuts it promptly.
+    const auto mixed_cap = [](const PrefillPacing& pacing, std::uint32_t planned,
+                              std::uint64_t prefix) {
+        const auto cap = pacing.step_cap(prefix, planned);
+        return cap == 0 ? planned : cap;
+    };
+    constexpr std::uint64_t ms = 1'000'000;
+    constexpr auto span = 65536U;
+    const auto disabled = PrefillPacing::observed_spans(0, false);
+    failures += check(!disabled.enabled() && mixed_cap(disabled, span, 0) == span,
+                      "disabled adaptive pacing leaves the full span");
+    auto mixed = PrefillPacing::observed_spans(250, false);
+    failures += check(mixed.enabled() && mixed_cap(mixed, 8192, 0) == 128 &&
+                          mixed_cap(mixed, 13, 0) == 13 &&
+                          mixed_cap(mixed, 8192, 524'288) == 32,
+                      "cold mixed step probes conservatively, cuts deep contexts, preserves short tails");
+    mixed.step_done(0, 128, 20 * ms);
+    failures += check(mixed_cap(mixed, 8192, 128) == 256,
+                      "a fast mixed observation may at most double the next width");
+    mixed.step_done(128, 256, 400 * ms);
+    failures += check(mixed_cap(mixed, 8192, 384) == 128,
+                      "a slower step shrinks the next width");
+    mixed.step_done(384, 128, 2000 * ms);
+    failures += check(mixed_cap(mixed, 8192, 512) == 16,
+                      "long stalls can cut below the wide host-miss threshold");
+    auto deep_mixed = PrefillPacing::observed_spans(250, false);
+    deep_mixed.step_done(0, 512, 100 * ms);
+    failures += check(mixed_cap(deep_mixed, 8192, 0) == 1024 &&
+                          mixed_cap(deep_mixed, 8192, 512 * 1024) == 256,
+                      "deep context protects against excessive extrapolation");
+    deep_mixed.step_done(0, 0, 0);
+    failures += check(mixed_cap(deep_mixed, 8192, 0) == 1024,
+                      "empty timing cannot poison the estimate");
+    deep_mixed.step_done(524'288, 512, 1000 * ms);
+    failures += check(mixed_cap(deep_mixed, 8192, 524'288) == 96 &&
+                          mixed_cap(deep_mixed, 8192, 0) == 1024,
+                      "separate depth histories learn long context without poisoning shallow context");
+    deep_mixed.step_done(524'288, 512, 100 * ms);
+    failures += check(mixed_cap(deep_mixed, 8192, 524'288) == 128,
+                      "a fast observation recovers gradually after a slow step");
+    deep_mixed.step_done(524'288, 512, 8'000 * ms);
+    failures += check(mixed_cap(deep_mixed, 8192, 524'288) == 16,
+                      "recovery EMA must not hide a new severe stall");
+    auto width_history = PrefillPacing::observed_spans(250, false);
+    width_history.step_done(0, 256, 500 * ms);
+    width_history.step_done(0, 128, 20 * ms);
+    failures += check(mixed_cap(width_history, 8192, 0) == 96,
+                      "a fast narrow estimate cannot ignore a known slower wide band");
+    for (unsigned sample = 0; sample < 65; ++sample) {
+        width_history.step_done(0, 128, 20 * ms);
+    }
+    failures += check(mixed_cap(width_history, 8192, 0) == 256,
+                      "a stale wide-band stall allows a bounded later re-probe");
+
+    // An arrived prompt cannot consume all worker service while decode is
+    // runnable. Conversely, after measured decode service it must progress.
+    mixed.step_done(0, 512, 100 * ms);
+    mixed.reset_credit();
+    mixed.round_done(200 * ms, false);
+    failures += check(!mixed.prefill_due(1), "solo decode earns no mixed scheduling credit");
+    mixed.round_done(50 * ms, true);
+    failures += check(!mixed.prefill_due(1), "a new mixed operation gives decoding time");
+    mixed.round_done(50 * ms, true);
+    failures += check(!mixed.prefill_due(0) && mixed.prefill_due(2),
+                      "a prompt is due after equal service, but never before a decode round");
+    mixed.step_done(0, 128, 10'000 * ms);
+    mixed.reset_credit();
+    mixed.round_done(501 * ms, true);
+    failures += check(mixed.prefill_due(1),
+                      "an overshooting prompt cannot indefinitely delay the next prompt");
+    auto short_budget = PrefillPacing::observed_spans(100, false);
+    failures += check(mixed_cap(short_budget, 8192, 0) == 48,
+                      "smaller explicit budget can select a narrower latency route");
+    auto by_round = PrefillPacing::observed_spans(0, true);
+    by_round.round_done(20 * ms, true);
+    failures += check(by_round.enabled() && by_round.target_ns() == 20 * ms,
+                      "round mode uses measured decode duration");
+    by_round.step_done(0, 128, 40 * ms);
+    failures += check(mixed_cap(by_round, 8192, 0) == 48,
+                      "round mode adapts below the wide path");
+
+    // A deterministic simulated worker with 15 ms decode rounds and 200 ms
+    // minimum prompt service must interleave, rather than holding all 20K tokens
+    // of the second request in one uninterrupted executor span. Verify both
+    // kinds of work advance before each other completes.
+    auto simulated = PrefillPacing::observed_spans(250, false);
+    std::uint32_t remaining = 20'480, output = 512, sim_rounds = 0, computed = 0;
+    std::uint64_t longest_gap = 0, since_token = 0;
+    for (unsigned units = 0; remaining && output && units < 1000; ++units) {
+        if (simulated.prefill_due(sim_rounds)) {
+            const auto part = mixed_cap(simulated, std::min(8192U, remaining), computed);
+            const auto elapsed = (100 + 100ULL * part / 128) * ms;
+            simulated.step_done(computed, part, elapsed);
+            simulated.reset_credit();
+            sim_rounds = 0;
+            computed += part;
+            remaining -= part;
+            since_token += elapsed;
+        } else {
+            since_token += 15 * ms;
+            longest_gap = std::max(longest_gap, since_token);
+            since_token = 0;
+            simulated.round_done(15 * ms, true);
+            ++sim_rounds;
+            --output;
+        }
+    }
+    failures += check(computed > 0 && output < 512 && longest_gap < 500 * ms &&
+                          (!remaining || !output),
+                      "mixed scheduling makes bounded progress on both simulated users");
+
+
     // A step of overlapped chunks: a quantum for each whole chunk its tokens and the carry hold,
     // and one for the rest where it ends its segment of the prompt.
     std::uint32_t rest = 0;

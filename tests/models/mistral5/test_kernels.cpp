@@ -965,6 +965,12 @@ void products(int n, int used, bool tabled = false, int routes = selected, int s
         owners.end[0] = half;
         owners.end[1] = used;
         owners.rows[1] = other.p();
+        Array<B> direct(n * latent);
+        k::combine_ranked<G>(layer, owners, held.p(), ids.p(), w.p(), direct.p(), n, routes,
+                             nullptr);
+        direct.load();
+        expect(std::memcmp(direct.host.data(), out.host.data(), direct.host.size() * sizeof(B)) == 0,
+               "ranked direct combine differs from original exact combine");
         k::gather_ranked_rows<G>(owners, fused.p(), ids.p(), n, routes, nullptr);
         fused.load();
         k::gather_rows<G>(other.p(), held.p(), ids.p(), half, used, n, routes, nullptr);
@@ -1766,6 +1772,65 @@ void steered_write(const std::vector<int>& owners, int adapters, int n, int row_
     }
 }
 
+// A five-way uneven placement (including an empty rank). Fill only owned rows,
+// poison the unused rows, and compare the fused result to both the ordinary
+// ordered gather+combine and an independent FP64 weighted RMS oracle.
+template <class G>
+void ranked_combine(int routes) {
+    constexpr int n = 257, latent = G::latent;
+    const int pairs = n * routes;
+    const std::array<int, 5> ends{49, 49, 127, 301, 512};
+    std::array<std::unique_ptr<Array<B>>, 5> shards;
+    for (auto& shard : shards) {
+        shard = std::make_unique<Array<B>>(pairs * latent);
+        std::fill(shard->host.begin(), shard->host.end(), B(NAN));
+    }
+    Array<int> ids(pairs);
+    Array<float> weights(pairs);
+    Array<B> full(pairs * latent), norm(latent), expected(n * latent), direct(n * latent);
+    weights.random();
+    norm.random();
+    full.random();
+    k::RankedGather ranks;
+    ranks.count = int(ends.size());
+    for (int r = 0; r < ranks.count; ++r) {
+        ranks.end[r] = ends[r];
+        ranks.rows[r] = shards[r]->p();
+    }
+    for (int p = 0; p < pairs; ++p) {
+        ids[p] = int(rng() % 512);
+        const auto owner = std::upper_bound(ends.begin(), ends.end(), ids[p]) - ends.begin();
+        std::copy_n(full.host.begin() + p * latent, latent, shards[owner]->host.begin() + p * latent);
+    }
+    ids.upload();
+    for (auto& shard : shards) { shard->upload(); }
+    Layer layer{};
+    layer.latent_norm = norm.p();
+    k::combine<G>(layer, full.p(), weights.p(), expected.p(), n, routes, nullptr);
+    k::combine_ranked<G>(layer, ranks, shards[0]->p(), ids.p(), weights.p(), direct.p(), n,
+                         routes, nullptr);
+    expected.load();
+    direct.load();
+    expect(std::memcmp(expected.host.data(), direct.host.data(), direct.host.size() * sizeof(B)) == 0,
+           "five-rank direct combine differs from ordered BF16 result");
+    for (int t = 0; t < n; ++t) {
+        std::array<double, latent> sums{};
+        double sq = 0;
+        for (int d = 0; d < latent; ++d) {
+            for (int r = 0; r < routes; ++r) {
+                const int pair = t * routes + r;
+                sums[d] += double(weights[pair]) * float(full[pair * latent + d]);
+            }
+            sq += sums[d] * sums[d];
+        }
+        const double inv = 1. / std::sqrt(sq / latent + 1e-5);
+        for (int d = 0; d < latent; ++d) {
+            close(direct[t * latent + d], sums[d] * inv * float(norm[d]),
+                  1e-5, "ranked combine FP64 oracle", .005);
+        }
+    }
+}
+
 template <class G>
 void geometry(bool wide_calls) {
     wide<G>(1, true);
@@ -1780,6 +1845,7 @@ void geometry(bool wide_calls) {
     for (int routes : {1, 4, selected, most_selected}) {
         routing<G>(routes);
         routing_nan<G>(routes);
+        ranked_combine<G>(routes);
     }
     products<G>(1, selected);
     products<G>(6, 14);

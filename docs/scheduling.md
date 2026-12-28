@@ -313,3 +313,33 @@ tools marked `strict`. Final JSON responses can also use [structured output](htt
 
 Prompt-token usage includes chat-template and expanded media tokens. Generated-token usage comes
 from accepted output token IDs, including a stop token whose decoded text may be withheld.
+
+### Mistral 5 adaptive mixed execution
+
+Mistral 5 (heads, layers and balanced) uses a 250 ms soft mixed-prefill budget by
+default. A prompt alone still runs its executor's full span (up to 65,536 tokens).
+Once another request generates, the next prompt operation starts at a conservative
+128-token probe (less for explicit small budgets or round mode), scales in
+64-token units above that width and 16-token units below, from completed mixed-step
+timings, and grows at most twofold per observation. The existing prefill pacing
+controller retains separate moving estimates by width band and prefix depth:
+a newly slower sample reduces its next cap immediately, while recovery uses a
+quarter-weight moving average. A stale band is eligible for a bounded re-probe
+after 64 other observations. Each engine placement/mode has its own history. On an eligible direct MoE gather
+configuration, a cut below 256 tokens uses the original copied route; the lower
+width can still be preferable to an over-budget wide operation. A much deeper prefix initially
+reduces the predicted affordable width. The limit covers all prompt pieces and
+branches in that pass and respects existing cache frontiers. The worker fences its
+GPU work before publishing prompt progress; it then prioritizes ready decode and
+approximately balances time across prompt and decode work. A prompt skipped
+repeatedly ages into priority. The old whole-span scheduling can be selected with
+`--prefill-stall-budget-ms 0`; an explicit `--decode-rounds-per-prefill N` overrides
+the automatic wall-time balance.
+
+The budget is best-effort, not a hard latency guarantee: a minimum-sized operation,
+KV growth, expert delivery, vision encode, prefix restore, speculative round or
+other indivisible work can exceed it. Smaller prompt operations may cost more per
+token. The server's existing paced-prefill counters report prompt steps cut and
+the originally planned tokens deferred. Measure per-stream inter-token pauses as
+well as TTFT and throughput on the target device; a single aggregate rate does not
+reveal generation stalls.

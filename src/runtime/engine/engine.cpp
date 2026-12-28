@@ -28,6 +28,7 @@
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/mistral5_core.h"
+#include "runtime/engine/prefill_pacing.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
@@ -911,6 +912,14 @@ EngineOptions prepared_engine_options(EngineOptions options) {
         throw std::invalid_argument("this artifact is an action model (DexterPolicy): it answers "
                                     "observations with cursor rows, not prompts with text, and "
                                     "runs in a server of its own, ninfer-serve FILE");
+    }
+    // Mistral's layer-major spans can occupy the worker for many seconds. Resolve
+    // its automatic mixed-request budget before the generic normalizer defaults
+    // the optional round-budget flag by concurrency. An explicit CLI 0 supplies
+    // false, distinguishing a legacy whole-span A/B run from the automatic choice.
+    if (!options.prefill_stall_budget_ms && !options.prefill_stall_round_budget.has_value() &&
+        runtime::is_mistral5_artifact(options.artifact_path)) {
+        options.prefill_stall_budget_ms = runtime::PrefillPacing::kObservedDefaultBudgetMs;
     }
     if (options.memory_plan) {
         ContextCacheOptions& cache = options.context_cache;

@@ -164,6 +164,10 @@ void take_rows(const void* rows, B* products, const int* cached, const int* miss
 template <class G>
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
              int routes, cudaStream_t stream);
+// Weighted sum of the same BF16 route rows, read directly from their owning buffers.
+template <class G>
+void combine_ranked(const Layer& layer, RankedGather ranks, const B* products, const int* ids,
+                    const float* weights, B* result, int n, int routes, cudaStream_t stream);
 template <class G>
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,

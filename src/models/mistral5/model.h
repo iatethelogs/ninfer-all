@@ -142,7 +142,8 @@ struct MatrixRanks {
 place_matrices(const artifact::Reader& reader, const std::function<bool(std::string_view)>& loaded,
                std::span<const std::uint64_t> free_bytes, std::uint64_t state_bytes, double share,
                std::uint64_t attention_bytes = 0, std::uint64_t gdp_state_bytes = 0,
-               std::span<const std::uint8_t> compact_penalties = {});
+               std::span<const std::uint8_t> compact_penalties = {},
+               std::uint32_t prefill_chunk = 8192, std::uint32_t routes = selected);
 
 bool is_mistral5(const artifact::Reader& reader);
 std::unique_ptr<Model>

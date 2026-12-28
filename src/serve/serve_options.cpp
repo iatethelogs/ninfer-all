@@ -245,14 +245,16 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kIq1mExpertsHelp) +
            std::string(ninfer::product::kBosExpertGuardHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
-           "                                others generate (0: chunk / 64; 1 alternates)\n"
+           "                                others generate (0: chunk / 64; Mistral 5:\n"
+           "                                measured wall-time balance with stall budget)\n"
            "  --peer-prefill-span-chunks N  Qwen4Exp: cap a prefill span at N chunks\n"
            "                                while a short peer prefills (0: off)\n"
            "  --prefill-stall-budget-ms N|round\n"
            "                                cut a prefill step to about N ms, or to about one\n"
            "                                decode round, while others generate (0: the\n"
            "                                whole chunk; default round past\n"
-           "                                --max-concurrency 8, else 0; Qwen3.5 family)\n"
+           "                                --max-concurrency 8, else 0; Qwen3.5 family;\n"
+           "                                Mistral 5: measured steps, default 250 ms)\n"
            "  --default-max-tokens N        output limit of a request that sets none\n"
            "                                (default: the largest budget that still lets\n"
            "                                every lane be admitted at once, the remaining\n"

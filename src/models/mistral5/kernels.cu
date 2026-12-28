@@ -279,18 +279,53 @@ __global__ void route_kernel(const float* logits, const float* bias, int* ids, f
     }
 }
 
-template <class G>
+template <class G, bool Ranked = false>
 __global__ void combine_kernel(const B* products, const float* weights, Weight norm, B* y,
-                               int routes) {
+                               int routes, RankedGather ranks = {}, const int* ids = nullptr) {
     constexpr int latent = G::latent, turns = latent / 256;
     int t = blockIdx.x;
+    // A block owns one token, so every thread uses the same route owners.
+    // Read each BF16 product from its original allocation; preserve the route,
+    // component, and reduction order of the ordinary combine.
+    __shared__ const B* route_rows[most_selected];
+    // Nano can stage even sixteen routes in at most 24 KiB per CTA. Vectorized
+    // coalesced BAR1 reads avoid the serialized scalar loads of the reduction.
+    // The larger Flash geometry uses the same reduction from source pointers.
+    extern __shared__ __align__(16) unsigned char staging[];
+    if constexpr (Ranked) {
+        if (threadIdx.x < routes) {
+            const int pair = t * routes + threadIdx.x;
+            const int e = ids[pair];
+            int owner = 0;
+            while (owner + 1 < ranks.count && e >= ranks.end[owner]) { ++owner; }
+            const B* base = owner ? ranks.rows[owner] : products;
+            route_rows[threadIdx.x] = base + std::int64_t(pair) * latent;
+        }
+        __syncthreads();
+        if constexpr (G::latent == 768) {
+            constexpr int quads = latent / 8;
+            auto* tile = reinterpret_cast<uint4*>(staging);
+            for (int q = threadIdx.x; q < routes * quads; q += blockDim.x) {
+                tile[q] = reinterpret_cast<const uint4*>(route_rows[q / quads])[q % quads];
+            }
+            __syncthreads();
+        }
+    }
     float vals[turns], sq = 0.f;
     for (int j = 0; j < turns; ++j) {
         int i   = j * 256 + threadIdx.x;
         float z = 0;
         for (int k = 0; k < routes; ++k) {
             int pair = t * routes + k;
-            z += weights[pair] * get(products, pair * latent + i);
+            if constexpr (Ranked) {
+                const B* row = route_rows[k];
+                if constexpr (G::latent == 768) {
+                    row = reinterpret_cast<const B*>(staging) + k * latent;
+                }
+                z += weights[pair] * get(row, i);
+            } else {
+                z += weights[pair] * get(products, pair * latent + i);
+            }
         }
         vals[j] = z;
         sq += z * z;
@@ -943,6 +978,20 @@ void combine(const Layer& l, const B* products, const float* weights, B* result,
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The same reduction with peer/copy receipt rows, without a root product copy.
+template <class G>
+void combine_ranked(const Layer& l, RankedGather ranks, const B* products, const int* ids,
+                    const float* weights, B* result, int n, int routes, cudaStream_t stream) {
+    if (ranks.count < 2 || ranks.count > RankedGather::max_ranks ||
+        routes < 1 || routes > most_selected) {
+        throw std::invalid_argument("Mistral 5: invalid ranked combine dimensions");
+    }
+    const std::size_t shared = G::latent == 768 ? std::size_t(routes) * G::latent * sizeof(B) : 0;
+    combine_kernel<G, true><<<n, 256, shared, stream>>>(products, weights, l.latent_norm, result,
+                                                       routes, ranks, ids);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <class G>
 void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n, Trail trail,
            cudaStream_t stream) {
@@ -1211,6 +1260,8 @@ void save_embeddings(const float* streams, B* out, int n, cudaStream_t stream) {
                          B*, B*, void*, int, int, cudaStream_t, bool);                             \
     template void expert_products<G>(const Layer&, const void* const*, int, const int*, const B*,  \
                                      B*, B*, void*, int, int, cudaStream_t, bool);                 \
+    template void combine_ranked<G>(const Layer&, RankedGather, const B*, const int*,           \
+                                    const float*, B*, int, int, cudaStream_t);                   \
     template void combine<G>(const Layer&, const B*, const float*, B*, int, int, cudaStream_t);    \
     template void delta<G>(const Layer&, Delta, B*, float*, void*, int, Trail, cudaStream_t);      \
     template void attend<G>(Attention, void*, const int*, int, int, float*, int, cudaStream_t);    \

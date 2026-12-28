@@ -869,7 +869,8 @@ struct EngineOptions {
     // fewer (at least one) before a shorter prefill unit and more before a longer one. A decode
     // round takes tens of milliseconds and a chunk hundreds, so strict alternation (1) leaves
     // decoding streams a token per chunk; 0 is prefill_chunk / 64. Qwen3.8-Flash-Next counts a
-    // speculative round as the tokens its requests fed on average.
+    // speculative round as the tokens its requests fed on average. For Mistral 5
+    // with an active stall budget, 0 balances measured decode and prefill wall time.
     std::uint32_t decode_rounds_per_prefill = 0;
     // Qwen4Exp limits a prefill span to this many chunks when a concurrent
     // prompt can finish within the limit. Range 1..8, or 0 to disable the cap.
@@ -879,12 +880,14 @@ struct EngineOptions {
     // milliseconds: a multiple of 128 tokens, at least 512. Each token of the other streams then
     // waits about this long instead of a whole chunk, and the prompt prefills slower, since a
     // shorter step reads the weights for fewer tokens. 0 runs the planned chunk; at most 60000.
-    // Qwen3.5-family models only.
+    // Qwen3.5-family models. Mistral 5 instead learns cost from measured mixed
+    // operations, down to 16 tokens; its automatic default is 250 ms. Explicitly
+    // disabling that default requires setting prefill_stall_round_budget to false.
     std::uint32_t prefill_stall_budget_ms = 0;
     // Where prefill_stall_budget_ms is 0: cut such a step to about one decode round's measured
     // time instead (a multiple of 128 tokens, at least 256), so that a stream waits about two
     // rounds for a token while a prompt prefills beside it. Unset: on past 8 requests. Qwen3.5-
-    // family models only.
+    // family models; Mistral 5 also supports this budget (minimum 16 tokens).
     std::optional<bool> prefill_stall_round_budget;
     // Prefill with the fast INT8-KV prompt-attention kernel and round prefill_chunk down to whole
     // prompt-attention waves. Off keeps the default kernel and the requested chunk.

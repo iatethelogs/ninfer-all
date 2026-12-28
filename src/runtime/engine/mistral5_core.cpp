@@ -57,16 +57,15 @@ bool is_mistral5_artifact(const std::filesystem::path& path) {
     } catch (const std::exception&) { return false; }
 }
 
-ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceContext& device) {
+namespace {
+
+ConstructedMistral5 construct_mistral5_plan(const EngineOptions& options, DeviceContext& device,
+                                         bool legacy_layers, bool& compact_layers_selected) {
     using namespace models::mistral5;
     const auto start   = std::chrono::steady_clock::now();
     const auto& hybrid = options.hybrid_experts;
     const auto& spec   = options.speculative;
     const bool mtp     = spec.backend == SpeculativeBackend::Mtp;
-    if (options.prefill_stall_budget_ms != 0) {
-        throw std::invalid_argument("Mistral 5 sizes its own prefill steps; "
-                                    "--prefill-stall-budget-ms applies to Qwen3.5-family models");
-    }
     if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
         throw std::invalid_argument("Mistral 5 runs on one GPU, or divides its routed experts "
                                     "over several with --tensor-parallel");
@@ -240,36 +239,50 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                                                           shares.end(), 0.0);
         const std::uint64_t recurrent = states * recurrent_state_bytes(reader, mtp);
         std::vector<std::uint8_t> compact_penalties;
-        if (balanced) {
+        if (distribute) {
+            // V4 layers already moved only enough DSA for its fixed memory
+            // estimate. V5 defaults to the chunk-aware, topology-first compact
+            // DSA path; explicit balanced still has the old balanced placement.
+            bool compact = !balanced;
             if (const char* policy = std::getenv("NINFER_MISTRAL5_MIXER_PLACEMENT");
                 policy && *policy) {
                 if (std::string_view(policy) == "compact") {
-                    compact_penalties.resize(device.size());
-                    for (std::size_t r = 1; r < device.size(); ++r) {
-                        const bool write = device.peer_access(0, r);
-                        const bool read = device.peer_access(r, 0);
-                        const bool staged =
-                            options.tensor_parallel_transport == TensorParallelTransport::Host ||
-                            (!write && !read);
-                        compact_penalties[r] = staged ? 2 : (write && read ? 0 : 1);
-                    }
-                } else if (std::string_view(policy) != "balanced") {
+                    compact = true;
+                } else if (std::string_view(policy) == "balanced") {
+                    compact = false;
+                } else {
                     throw std::invalid_argument(
                         "NINFER_MISTRAL5_MIXER_PLACEMENT: balanced or compact");
                 }
             }
+            if (compact && !legacy_layers) {
+                compact_penalties.resize(device.size());
+                for (std::size_t r = 1; r < device.size(); ++r) {
+                    const bool write = device.peer_access(0, r);
+                    const bool read = device.peer_access(r, 0);
+                    const bool staged =
+                        options.tensor_parallel_transport == TensorParallelTransport::Host ||
+                        (!write && !read);
+                    compact_penalties[r] = staged ? 2 : (write && read ? 0 : 1);
+                }
+            }
         }
-        ranks                             = place_matrices(
+        const auto placement_chunk =
+            std::min({16384U, options.prefill_chunk ? options.prefill_chunk : 8192U,
+                      std::max(256U, options.max_context)});
+        const auto configured_routes = hybrid.experts_per_token.value_or(0);
+        ranks = place_matrices(
             reader, held, rank_free_bytes(device), caches + recurrent + vision, share,
             distribute ? std::uint64_t(row) * options.max_context * options.max_concurrency : 0,
             balanced ? states * recurrent_state_bytes(reader, false) / gdp_layers : 0,
-            compact_penalties);
+            compact_penalties, placement_chunk, configured_routes ? configured_routes : selected);
+        compact_layers_selected = !balanced && ranks.compact_mixers;
         if (!compact_penalties.empty()) {
             publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Info,
-                "Mistral 5: compact mixer placement %s",
+                "Mistral 5: compact %s placement %s", balanced ? "mixer" : "layers",
                 ranks.compact_mixers ? "accepted (whole-slot byte budget)"
-                                     : "fell back to balanced (estimated root relief unavailable)");
+                                     : "fell back to legacy (estimated root relief unavailable)");
         }
         // Flash's drafts do not pay where its first device is this short of memory: over two RTX
         // 4090, experts in host memory, without drafts and with two, prompts of 57,000 tokens took
@@ -509,15 +522,16 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                            : hot                 ? " a layer, the most routed first, each device's "
                                                    "on that device"
                                                  : ", each device's on that device");
-        if (balanced) {
+        if (distribute) {
             const auto target_count = [&](char kind) {
                 return std::ranges::count_if(
                     model->layers, [&](const Layer& l) { return l.kind == kind && l.q.rank == 0; });
             };
             publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Info,
-                "Mistral 5: balanced rank 0 holds %zu GDP mixers and %zu target DSA layers",
-                std::size_t(target_count('M')), std::size_t(target_count('*')));
+                "Mistral 5: %s rank 0 holds %zu GDP mixers and %zu target DSA layers",
+                balanced ? "balanced" : "layers", std::size_t(target_count('M')),
+                std::size_t(target_count('*')));
         }
         for (std::size_t r = 1; r < device.size(); ++r) {
             const auto dsa = std::ranges::count(ranks.attention, int(r));
@@ -620,6 +634,26 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     instance->model = std::move(model);
     out.instance    = std::move(instance);
     return out;
+}
+
+} // namespace
+
+ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceContext& device) {
+    bool compact_layers_selected = false;
+    try {
+        return construct_mistral5_plan(options, device, false, compact_layers_selected);
+    } catch (const DeviceMemoryExhausted& error) {
+        if (!compact_layers_selected) { throw; }
+        // The estimate used full-slot payloads, but actual allocations also
+        // include rounding, route-dependent scratch, graph pools and other
+        // residents. The failed plan is already destroyed: retry the V4 layers
+        // placement without reducing either slot's context or changing precision.
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Mistral 5: compact layers placement fell back to legacy "
+                           "(actual allocation rejected: %s)", error.what());
+        device.synchronize();
+        return construct_mistral5_plan(options, device, true, compact_layers_selected);
+    }
 }
 
 } // namespace ninfer::runtime

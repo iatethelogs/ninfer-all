@@ -497,6 +497,22 @@ template <class G>
 constexpr std::uint64_t kSpanRoom =
     (std::uint64_t(1) << 30) + 8 * 2048 * 3 * std::uint64_t(G::hidden) * sizeof(float);
 
+// Extra root room beside its kept 2048-token scratch and one expert bank.
+// Reserve the selected chunk's actual residual rows and a wide workspace, not a
+// hypothetical 16K span plus a fixed extra GiB (v4). This favors keeping DSA
+// local for smaller chunks, while leaving more room when 16K was requested.
+// Long layer-by-layer spans still borrow from the elastic expert cache at run
+// time; this estimate does not trade a full context for optional span buffers.
+// Startup verifies every rank's actual allocation; no estimated span is a
+// guarantee of speed or capacity. The original placement remains selectable.
+template <class G>
+std::uint64_t compact_chunk_room(std::uint32_t chunk, std::uint32_t routes) {
+    const auto n = std::uint64_t(chunk);
+    const auto scratch = 2 * n * (3 * std::uint64_t(G::hidden) + G::latent +
+                                  std::max<std::uint64_t>(G::mlp, routes * (G::width + G::latent)));
+    return n * 3 * G::hidden * sizeof(float) + (chunk > 2048 ? scratch : 0);
+}
+
 } // namespace
 
 MatrixRanks place_matrices(const artifact::Reader& reader,
@@ -504,7 +520,8 @@ MatrixRanks place_matrices(const artifact::Reader& reader,
                            std::span<const std::uint64_t> free_bytes, std::uint64_t state_bytes,
                            double share, std::uint64_t attention_bytes,
                            std::uint64_t gdp_state_bytes,
-                           std::span<const std::uint8_t> compact_penalties) {
+                           std::span<const std::uint8_t> compact_penalties,
+                           std::uint32_t prefill_chunk, std::uint32_t routes) {
     // Another device's own part: the exchange, its transfer banks and a cache worth the name.
     constexpr std::uint64_t kPeerRoom = std::uint64_t(4) << 30;
     // What the count may lack of what the executor asks for.
@@ -532,6 +549,28 @@ MatrixRanks place_matrices(const artifact::Reader& reader,
     std::vector<std::uint64_t> mixer_workspace(room.size(), 0);
     constexpr std::uint64_t peer_attention_workspace = std::uint64_t(768) << 20;
     constexpr std::uint64_t peer_gdp_workspace = std::uint64_t(1024) << 20;
+    if (!compact_penalties.empty() && !gdp_state_bytes && attention_bytes && room.size() > 1) {
+        const auto chunk = std::clamp(prefill_chunk, 256U, 16384U);
+        const auto chunk_room = flash ? compact_chunk_room<Flash>(chunk, routes)
+                                      : compact_chunk_room<Nano>(chunk, routes);
+        const auto desired = least + bank + kSpare + chunk_room;
+        const auto target = desired > room[0] ? desired - room[0] : 0;
+        // Holders keep their workspace for a whole chunk (unlike the root's
+        // elastic scratch). Large requested chunks need a larger peer estimate.
+        const auto peer_work = peer_attention_workspace +
+                               (chunk > 8192 ? std::uint64_t(chunk - 8192) *
+                                                   (flash ? Flash::hidden : Nano::hidden) * 16 : 0);
+        std::vector<std::uint64_t> payloads(pattern.size());
+        for (std::size_t i = 0; i < pattern.size(); ++i) {
+            if (pattern[i] == '*') { payloads[i] = with(block(i) + "attention/") + attention_bytes; }
+        }
+        if (auto plan = compact_attention_placement(payloads, room, target, kPeerRoom,
+                                                     peer_work, compact_penalties)) {
+            out.attention = std::move(plan->ranks);
+            out.compact_mixers = true;
+            return out;
+        }
+    }
     // Experimental comparison to the byte-balanced mode. Aim for fewer round trips
     // while budgeting the same full slot states, second bank, span and root spare.
     // If the compact heuristic cannot meet that estimate, use the existing placement

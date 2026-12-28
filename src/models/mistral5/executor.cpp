@@ -33,6 +33,7 @@
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 #include "ops/sparse_attention/sealed.h"
+#include <exception>
 #include <cublas_v2.h>
 #include <algorithm>
 #include <array>
@@ -300,6 +301,11 @@ struct Core : Products {
         std::unique_ptr<CpuExperts> cpu;
         std::unique_ptr<ExpertDelivery> delivery;
         DeviceBuffer local, intermediate, workspace; // its pairs' IDs, up products, grouping
+        // An eager wide call publishes all peers' delivery requests before
+        // waiting for any. The input is the exchange's stable receive buffer.
+        const std::byte* pending_input = nullptr;
+        ExpertDelivery::Call pending_call{};
+
         // Beside an elastic expert cache the three hold kept_tokens' pairs, enough for decoding and
         // verification; a wider prompt call borrows them for its chunk from this device's own
         // cache (lend_peers(), give_back_peers()), `lent` while it runs.
@@ -320,6 +326,8 @@ struct Core : Products {
     std::vector<Peer> peers; // by rank; rank 0's is unused
     std::unique_ptr<ExpertParallelExchange> exchange;
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
+    std::size_t deferred_expert_slot = 0;
+    bool deferred_failed = false;
 
     // The matrices that another device holds (Matrix::rank): a call's input goes there, the product
     // comes back, and the device computes it on the stream of its experts (on_holder()).
@@ -363,7 +371,18 @@ struct Core : Products {
     bool prompting   = false; // the call that runs is a prompt's (forward(), forward_pieces())
     const bool direct_gather_enabled = [] {
         const char* mode = std::getenv("NINFER_MISTRAL5_MOE_RESULT");
-        return mode && std::string_view(mode) == "direct-gather";
+        return mode && (std::string_view(mode) == "direct-gather" ||
+                        std::string_view(mode) == "direct-combine");
+    }();
+
+    const bool direct_combine_enabled = [] {
+        const char* mode = std::getenv("NINFER_MISTRAL5_MOE_RESULT");
+        return mode && std::string_view(mode) == "direct-combine";
+    }();
+
+    const bool parallel_dispatch_enabled = [] {
+        const char* mode = std::getenv("NINFER_MISTRAL5_MOE_DISPATCH");
+        return mode && std::string_view(mode) == "parallel";
     }();
 
     // The side stream of fork_experts().
@@ -1008,6 +1027,12 @@ struct Core : Products {
                 std::fprintf(stderr,
                     "Mistral 5: MoE direct-gather verified peers %zu/%zu, root receipts %.2f MiB\n",
                     direct_ranks, device.size() - 1, double(exchange->device_bytes(0)) / 1048576.0);
+                if (direct_combine_enabled && direct_ranks) {
+                    std::fprintf(stderr, "Mistral 5: MoE direct-combine enabled (wide calls)\n");
+                }
+            }
+            if (parallel_dispatch_enabled && distributed) {
+                std::fprintf(stderr, "Mistral 5: MoE parallel dispatch enabled (wide eager prompts)\n");
             }
             peers.resize(device.size());
             for (std::size_t r = 1; r < peers.size(); ++r) {
@@ -2431,9 +2456,30 @@ struct Core : Products {
         return false;
     }
 
+    // Wide exact and fast calls in the direct-combine experiment can write the
+    // latent projection and router IDs straight into the ordinary CUDA send
+    // allocation. All consumers finish before the next route overwrites it.
+    // Narrow, graph and side-stream paths retain their original buffers.
+    bool packed_expert_input(int n) const {
+        return direct_combine_enabled && !ranges.empty() && fused_expert_gather(n);
+    }
+
+    int* packed_ids(int n) const {
+        return reinterpret_cast<int*>(static_cast<B*>(pack.p) + std::size_t(n) * latent);
+    }
+
     void route(const Layer& l, const B* in, B* down, int n) {
+        if (deferred_failed ||
+            (parallel_dispatch_enabled &&
+             std::ranges::any_of(peers, [](const Peer& p) { return p.pending_input; }))) {
+            throw std::logic_error("Mistral 5: interrupted deferred expert delivery");
+        }
         prefill_profile::Section profile("moe");
         auto* ids  = static_cast<int*>(indices.p);
+        if (packed_expert_input(n)) {
+            down = static_cast<B*>(pack.p);
+            ids = packed_ids(n);
+        }
         auto* gate = static_cast<float*>(router.p);
         linears(std::array<kernels::Projection, 2>{{{l.router, gate, experts, true},
                                                     {l.compress, down, latent, false}}},
@@ -2537,7 +2583,7 @@ struct Core : Products {
         prefill_profile::Section profile("moe");
         const std::size_t pairs = std::size_t(n) * routes, rows = n * latent * sizeof(B);
         auto* in                = static_cast<std::byte*>(pack.p);
-        {
+        if (!packed_expert_input(n)) {
             prefill_profile::Scope copy("moe_pack", stream, rows + pairs * sizeof(int),
                                         device.device, device.device);
             CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, stream));
@@ -2570,23 +2616,76 @@ struct Core : Products {
                                 direct_expert_gather(r, n));
                 continue;
             }
-            // A narrow call's input reaches the CPU's share of its misses, whose rows join the
-            // part before the reply (the other devices' pairs' rows there are not read).
+            // A narrow call's input reaches the CPU's share of its misses.
+            if (peer.pending_input) {
+                throw std::logic_error("Mistral 5: previous deferred expert delivery is pending");
+            }
             const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
             const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream,
                                                 peer.cpu && staged(n)
                                                     ? std::span(&in, 1)
                                                     : std::span<const ExpertDelivery::Input>());
-            held_products(l, *peer.delivery, c, int(last - first), mine,
-                          reinterpret_cast<const B*>(input), peer.products(),
-                          static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
-            if (c.cpu) {
-                kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
-                                      c.missing_ids, c.cpu, n, routes, peer.stream);
+            if (defer_expert_products(n)) {
+                // In eager mode await() waits on the CPU for the host worker.
+                // Publish every rank first; the independent mixer and shared
+                // FFN can be submitted before consuming these deliveries.
+                peer.pending_input = input;
+                peer.pending_call = c;
+                deferred_expert_slot = slot;
+            } else {
+                finish_peer_products(l, r, input, c, n, slot);
             }
-            exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream,
-                                direct_expert_gather(r, n));
         }
+    }
+
+    bool defer_expert_products(int n) const {
+        return parallel_dispatch_enabled && prompting && fused_expert_gather(n);
+    }
+
+    // Called with this rank current. The worker's published list and the
+    // stream's input lifetime are both ordered by the original delivery/link.
+    void finish_peer_products(const Layer& l, std::size_t r, const std::byte* input,
+                              const ExpertDelivery::Call& c, int n, std::size_t slot) {
+        Peer& peer = peers[r];
+        const auto [first, last] = ranges[r];
+        held_products(l, *peer.delivery, c, int(last - first), peer.ids(),
+                      reinterpret_cast<const B*>(input), peer.products(),
+                      static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
+        if (c.cpu) {
+            kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
+                                  c.missing_ids, c.cpu, n, routes, peer.stream);
+        }
+        exchange->reply(r, std::size_t(n) * routes * latent * sizeof(B), slot, peer.stream,
+                        direct_expert_gather(r, n));
+    }
+
+    void finish_deferred_experts(const Layer& l, int n) {
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            Peer& peer = peers[r];
+            if (!peer.pending_input) { continue; }
+            RankBinding bind(device, r);
+            finish_peer_products(l, r, peer.pending_input, peer.pending_call, n,
+                                 deferred_expert_slot);
+            peer.pending_input = nullptr;
+        }
+    }
+
+    // An exception between publish and await must not leave the service
+    // touching a borrowed ID buffer as the loan guard returns its granules.
+    // The interrupted executor is failed even if this best-effort drain succeeds.
+    bool abort_deferred_experts() noexcept {
+        bool interrupted = false;
+        for (std::size_t r = 1; r < peers.size(); ++r) {
+            Peer& peer = peers[r];
+            if (!std::exchange(peer.pending_input, nullptr)) { continue; }
+            interrupted = true;
+            peer.pending_call = {};
+            try {
+                RankBinding bind(device, r);
+                peer.delivery->drain();
+            } catch (...) {} // retain the initial failure
+        }
+        return interrupted;
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
@@ -2856,7 +2955,12 @@ struct Core : Products {
         prefill_profile::Section profile("moe");
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
+        if (packed_expert_input(n)) {
+            down = static_cast<const B*>(pack.p);
+            ids = packed_ids(n);
+        }
         B* products       = tmp + n * routes * width;
+        if (defer_expert_products(n)) { finish_deferred_experts(l, n); }
         if (!delivery && ranges.empty()) {
             prefill_profile::Scope timing("expert_products", stream);
             kernels::moe<G>(l, resident(l, 0), ids, share, down, tmp, products, sum, routing.p, n,
@@ -2879,6 +2983,7 @@ struct Core : Products {
                 kernels::take_rows<G>(call.products, products, call.cached_ids, call.missing_ids,
                                       call.cpu, n, routes, stream);
             }
+            bool combined = false;
             if (!ranges.empty()) {
                 const auto parts = exchange->collect(stream);
                 if (fused_expert_gather(n)) {
@@ -2893,8 +2998,15 @@ struct Core : Products {
                     }
                     // When a verified peer part is exposed this timing includes remote loads,
                     // not a full slab copy. The exact byte count depends on GPU-resident routing.
-                    prefill_profile::Scope gather(direct ? "moe_direct_gather" : "moe_ranked_gather", stream);
-                    kernels::gather_ranked_rows<G>(owners, products, ids, n, routes, stream);
+                    if (direct_combine_enabled && direct) {
+                        prefill_profile::Scope timing("moe_direct_combine", stream);
+                        kernels::combine_ranked<G>(l, owners, products, ids, share, sum, n, routes,
+                                                   stream);
+                        combined = true;
+                    } else {
+                        prefill_profile::Scope gather(direct ? "moe_direct_gather" : "moe_ranked_gather", stream);
+                        kernels::gather_ranked_rows<G>(owners, products, ids, n, routes, stream);
+                    }
                 } else {
                     for (std::size_t r = 1; r < peers.size(); ++r) {
                         kernels::gather_rows<G>(static_cast<const B*>(parts[r - 1]), products, ids,
@@ -2903,7 +3015,7 @@ struct Core : Products {
                     }
                 }
             }
-            kernels::combine<G>(l, products, share, sum, n, routes, stream);
+            if (!combined) { kernels::combine<G>(l, products, share, sum, n, routes, stream); }
         }
         linear(l.expand, sum, routed, hidden, latent, n);
     }
@@ -3260,8 +3372,20 @@ struct Core : Products {
             }
             for (int row = 0; row < n; row += chunk) {
                 const int m = std::min(chunk, n - row);
-                layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
-                      limit - n + row + m);
+                try {
+                    layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
+                          limit - n + row + m);
+                } catch (...) {
+                    // Drain published requests before releasing scratch loans.
+                    // A partially submitted layer is not a request-local error.
+                    const bool interrupted = abort_deferred_experts();
+                    if (interrupted || (l.bank >= 0 && defer_expert_products(m))) {
+                        deferred_failed = true;
+                        std::throw_with_nested(std::runtime_error(
+                            "Mistral 5: interrupted deferred expert delivery"));
+                    }
+                    throw;
+                }
             }
         }
         keeps_decoded  = false;
@@ -3396,6 +3520,36 @@ struct Core : Products {
         }
     }
 
+    // Before mapping a full requested span, estimate the root's maximum loan
+    // including the *new* KV granules for each candidate prefix. A failed
+    // borrow used to leave the full span's KV backed before splitting in half,
+    // reducing the memory available to both halves. Take the largest complete
+    // chunk prefix that plausibly fits instead, without evicting before deciding.
+    // The existing transactional KV mapping and real loan remain authoritative
+    // (a concurrent allocation, bank reservation or mapping granularity can
+    // still require a smaller span). Only distributed growing caches use this
+    // optimization; all single-chunk inference and other architectures are unchanged.
+    std::size_t affordable_span(const Sequence& seq, std::size_t tokens) const {
+        const auto chunk = options.prefill_chunk;
+        if (!distributed_attention || !borrows || tokens <= chunk) { return tokens; }
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const auto available = std::uint64_t(free) + delivery->memory().cache_bytes +
+                               vmm::GranuleExchange::held_bytes(device.rank(0).device);
+        const auto have = rank_cache_ranges(seq, 0, seq.backed);
+        return largest_span_prefix(tokens, chunk, [&](std::size_t prefix) {
+            const auto end = seq.position + std::uint32_t(prefix);
+            const auto positions = std::min(options.max_context, (end + 255) / 256 * 256);
+            std::uint64_t missing = 0;
+            if (positions > seq.backed) {
+                for (const auto range : cache_growth(rank_cache_ranges(seq, 0, positions), have)) {
+                    missing += range.end - range.begin;
+                }
+            }
+            return missing + borrowed_bytes(std::uint32_t(prefix)) + launch_reserve() <= available;
+        });
+    }
+
     // A prompt step: where its calls share their misses, one of more than kSharedTokens and up to
     // kSharedPrompt tokens as two calls.
     void prompt(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0) {
@@ -3423,6 +3577,17 @@ struct Core : Products {
             }
         }
         const bool profiled = prompting && prefill_profile::enabled();
+        const auto prefix = affordable_span(seq, input.size());
+        if (prefix < input.size()) {
+            if (profiled) {
+                std::fprintf(stderr,
+                    "mistral5-profile span_split slot=%u tokens=%zu first=%zu back_ms=0 loan_ms=0 reason=budget\n",
+                    slot, input.size(), prefix);
+            }
+            step(slot, input.first(prefix), 0);
+            step(slot, input.subspan(prefix), rows, first, verifies);
+            return;
+        }
         using HostClock = std::chrono::steady_clock;
         const auto now = [&] { return profiled ? HostClock::now() : HostClock::time_point{}; };
         const auto elapsed = [](auto from, auto to) {

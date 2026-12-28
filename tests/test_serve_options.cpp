@@ -187,6 +187,10 @@ int main() {
                           parse({"ninfer-serve", "model.ninfer", "--prefill-stall-budget-ms", "250"})
                                   .prefill_stall_budget_ms == 250,
                       "--prefill-stall-budget-ms is off by default and keeps its value");
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).prefill_stall_round_budget.has_value() &&
+                          parse({"ninfer-serve", "model.ninfer", "--prefill-stall-budget-ms", "0"})
+                                  .prefill_stall_round_budget == false,
+                      "explicit zero stall budget differs from a model-specific automatic default");
     for (const char* value : {"60001", "-1", "x"}) {
         bool rejected = false;
         try {

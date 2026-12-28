@@ -260,6 +260,97 @@ int main() {
         }
     }
 
+    // V5 layers: exactly the minimum number of uniform whole DSA payloads,
+    // a full direct link before asymmetric or staged, and no partial charge on
+    // infeasible estimates. The root always retains all GDP states in this mode.
+    auto layers_room = compact_room;
+    if (const auto c = compact_attention_placement(payloads, layers_room, 2 * payload + 1,
+                                                     4 * GiB, 768 * MiB, direct);
+        !c || c->moved != 3 * payload || remote(c->ranks) != 3 ||
+        layers_room[0] != compact_room[0]) { return 28; }
+    layers_room = compact_room;
+    if (const auto c = compact_attention_placement(payloads, layers_room, 0,
+                                                     4 * GiB, 768 * MiB, direct);
+        !c || remote(c->ranks) != 1) { return 29; }
+    auto link_room = topology_room;
+    if (const auto c = compact_attention_placement(a_payload, link_room, GiB,
+                                                    4 * GiB, 512 * MiB, topology_penalty);
+        !c || c->ranks[0] != 2 || link_room[1] != topology_room[1]) { return 30; }
+    link_room = topology_room;
+    if (compact_attention_placement(a_payload, link_room, 3 * GiB,
+                                      4 * GiB, 512 * MiB, topology_penalty) ||
+        link_room != topology_room) { return 31; }
+    // Largest-first with most room leaves 1+1 units after four layers here,
+    // but exact bounded packing fits all five: 6+4 and 5+3+2.
+    std::array<std::uint64_t, 3> fragmentation{20, 13, 13};
+    const std::array<std::uint64_t, 5> uneven_payloads{6, 5, 4, 3, 2};
+    const std::array<std::uint8_t, 3> same_link{};
+    if (const auto c = compact_attention_placement(uneven_payloads, fragmentation, 20, 2, 1, same_link);
+        !c || c->moved != 20 || fragmentation[1] != 2 || fragmentation[2] != 2) { return 32; }
+
+    // Independent exhaustive oracle over small nonuniform payloads and topologies.
+    // Score is the maximum link class used, then the number of remote layers.
+    for (int repeat = 0; repeat < 200; ++repeat) {
+        std::array<std::uint64_t, 4> ram{20, 3 + next() % 12, 3 + next() % 12, 3 + next() % 12};
+        const auto initial = ram;
+        std::array<std::uint8_t, 4> links{0, std::uint8_t(next() % 3),
+                                         std::uint8_t(next() % 3), std::uint8_t(next() % 3)};
+        std::array<std::uint64_t, 6> a;
+        for (auto& bytes : a) { bytes = next() % 7; }
+        const auto target = std::uint64_t(1 + next() % 25);
+        constexpr auto impossible = std::pair{3, 7};
+        auto optimum = impossible;
+        for (unsigned assignment = 0; assignment < 4096; ++assignment) {
+            unsigned mask = assignment;
+            std::array<std::uint64_t, 4> used{};
+            std::uint64_t moved = 0;
+            int count = 0, tier = 0;
+            for (const auto bytes : a) {
+                const auto r = mask & 3U;
+                mask >>= 2;
+                if (!r || !bytes) { continue; }
+                if (!used[r]) { used[r] = 3; } // floor 2 + workspace 1
+                used[r] += bytes;
+                moved += bytes;
+                ++count;
+                tier = std::max(tier, int(links[r]));
+            }
+            if (moved >= target && std::ranges::equal(used, initial, std::less_equal<>())) {
+                optimum = std::min(optimum, std::pair{tier, count});
+            }
+        }
+        const auto c = compact_attention_placement(a, ram, target, 2, 1, links);
+        if (!c) {
+            if (optimum != impossible || ram != initial) { return 33; }
+            continue;
+        }
+        int tier = 0;
+        std::uint64_t moved = 0;
+        std::array<std::uint64_t, 4> used{};
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto r = std::size_t(c->ranks[i]);
+            if (!r) { continue; }
+            if (!a[i] || r >= ram.size()) { return 34; }
+            tier = std::max(tier, int(links[r]));
+            if (!used[r]) { used[r] = 1; }
+            used[r] += a[i];
+            moved += a[i];
+        }
+        if (std::pair{tier, int(remote(c->ranks))} != optimum || c->moved != moved ||
+            moved < target || ram[0] != initial[0]) { return 35; }
+        for (std::size_t r = 1; r < ram.size(); ++r) {
+            if (used[r] + ram[r] != initial[r] || ram[r] < 2) { return 36; }
+        }
+    }
+
+    // A partially fitting span should choose its largest complete prefix,
+    // not halve repeatedly or split the final chunk's logit rows.
+    if (largest_span_prefix(65536, 8192, [](auto n) { return n <= 57344; }) != 57344 ||
+        largest_span_prefix(20480, 8192, [](auto n) { return n <= 20479; }) != 16384 ||
+        largest_span_prefix(20480, 8192, [](auto n) { return n <= 20480; }) != 20480 ||
+        largest_span_prefix(8193, 8192, [](auto) { return false; }) != 8192 ||
+        largest_span_prefix(4096, 8192, [](auto) { return false; }) != 4096) { return 37; }
+
     // Five GPUs: exhaust every combination of directed root/peer links (4 peers, 8 bits).
     // Host fallback is allocated only for peers with neither verified direction; an
     // asymmetric link still uses direct read/write, and force-host remains a control.
@@ -296,6 +387,6 @@ int main() {
         }
     }
     std::cout << "PASS Mistral 5 whole attention placement and 2 x 524288 FP8 layout; balanced GDP "
-                 "state/trail layout; compact placement and topology/fallback; shared workspace, exact KV growth/rollback, 1024 MoE transport plans\n";
+                 "state/trail layout; compact placement and topology/fallback; DSA minimum-cardinality oracle; shared workspace, exact KV growth/rollback, 1024 MoE transport plans\n";
     return 0;
 }
