@@ -739,8 +739,8 @@ existing logical layer order, with invalid size/position rejected before transfe
 smaller shared-context budget. Explicit fixed expert caches reserve all slot KV up front.
 The mode requires distinct physical GPUs, exact FP8 target rows, and host/disk experts.
 Sealed/shared-page KV is rejected rather than silently mixing arithmetic or shortening a
-context. Exact prefill is the default. V3 also supports the existing lossy `--fast-prefill`
-algorithm on relocated DSA/GDP mixers; see [prefill optimization](mistral5-prefill-v3.md).
+context. Exact prefill is the default. V3 and V4 also support the existing lossy `--fast-prefill`
+algorithm on relocated DSA/GDP mixers; see [prefill optimization](mistral5-prefill-v3.md) and [V4 review](mistral5-prefill-v4.md).
 The existing heads mode stays available.
 
 #### Balanced mixer placement
@@ -784,7 +784,7 @@ the installed driver (12.8 or newer). Do not install a different driver, alter p
 or replace the deployed binary. Once the branch is published, use a separate checkout and build directory:
 
 ```bash
-git clone --branch mistral5-unified-p2p-v3 https://github.com/iatethelogs/ninfer-all.git ninfer-distributed
+git clone --branch mistral5-unified-p2p-v4 https://github.com/iatethelogs/ninfer-all.git ninfer-distributed
 cd ninfer-distributed
 scripts/fetch-media-sources.sh
 cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release \

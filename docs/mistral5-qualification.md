@@ -8,15 +8,15 @@ RAM/swap limit, mounts the model directory read-only, and removes only container
 ## Build the serving and optional qualification images
 
 ```bash
-git clone --branch mistral5-unified-p2p-v3 https://github.com/iatethelogs/ninfer-all.git ninfer-v3
-cd ninfer-v3
+git clone --branch mistral5-unified-p2p-v4 https://github.com/iatethelogs/ninfer-all.git ninfer-v4
+cd ninfer-v4
 DOCKER_BUILDKIT=1 docker build --build-arg CUDA_VERSION=12.9.1 \
   --build-arg UBUNTU_VERSION=24.04 --build-arg CUDA_REQUIREMENT=12.9 \
   --build-arg ARCHS=86 --build-arg JOBS=2 \
-  -t ninfer:mistral5-v3-sm86-cu129 .
+  -t ninfer:mistral5-v4-sm86-cu129 .
 DOCKER_BUILDKIT=1 docker build --target qualification --build-arg CUDA_VERSION=12.9.1 \
   --build-arg UBUNTU_VERSION=24.04 --build-arg ARCHS=86 --build-arg JOBS=2 \
-  -t ninfer:mistral5-v3-qualification-sm86-cu129 .
+  -t ninfer:mistral5-v4-qualification-sm86-cu129 .
 ```
 
 The runtime driver compatibility floor is 12.9; the NVIDIA driver comes from the host. The
@@ -33,10 +33,10 @@ different free host port if this test name or port is already in use.
 ```bash
 MODEL_DIR=/absolute/path/to/models
 MODEL=NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-r2-ninferall-v4.ninfer
-docker run --rm --name ninfer-v3-test --gpus all --memory=56g --memory-swap=56g \
+docker run --rm --name ninfer-v4-test --gpus all --memory=56g --memory-swap=56g \
   --ulimit memlock=-1 -p 127.0.0.1:8081:8080 \
   --mount "type=bind,source=$MODEL_DIR,target=/models,readonly" \
-  -e NINFER_IMAGE_ARCH=sm86 ninfer:mistral5-v3-sm86-cu129 \
+  -e NINFER_IMAGE_ARCH=sm86 ninfer:mistral5-v4-sm86-cu129 \
   serve "/models/$MODEL" --devices 0,1,2,3,4 --tensor-parallel \
   --tensor-attention balanced --tensor-parallel-transport auto \
   --expert-residency host --expert-host-mib 32768 --expert-locked-mib 8192 \
@@ -48,29 +48,48 @@ docker run --rm --name ninfer-v3-test --gpus all --memory=56g --memory-swap=56g 
 This example uses exact prefill. Append `--fast-prefill` only for a separate, lossy control.
 Run the benchmark below only after the standalone test server has been stopped.
 
+## Fast A/B at the real context capacity
+
+With an idle GPU host, run the exact path and direct-gather experiment without
+repeated long-context qualification (this does not certify both full histories):
+
+```bash
+python3 scripts/mistral5-qualify.py --model "$MODEL_DIR/$MODEL" \
+  --common-context 524288 --modes balanced --precisions exact \
+  --chunks 4096 --sizes 20480 --reps 2 --output 128 \
+  --quick --matrix-only --no-native --full-moe-result direct-gather \
+  --out results-exact20k
+```
+
+Repeat with `--reverse-order` and a new output directory to reduce load-order
+bias. Add `--baseline-image <v2-or-v3-image> --baseline-modes balanced
+--baseline-precisions exact` for the older exact binary. If a candidate now fits
+a different span, report throughput and configured geometry separately; a
+numerical comparison is inconclusive unless the geometry matches.
+
 ## Automatic qualification
 
 ```bash
 python3 scripts/mistral5-qualify.py \
   --model "$MODEL_DIR/$MODEL" --profile \
-  --image ninfer:mistral5-v3-sm86-cu129 \
-  --test-image ninfer:mistral5-v3-qualification-sm86-cu129 \
-  --out results-v3
+  --image ninfer:mistral5-v4-sm86-cu129 \
+  --test-image ninfer:mistral5-v4-qualification-sm86-cu129 \
+  --out results-v4
 ```
 
 For matched original-vs-new comparisons, optionally include `--baseline-image <original-image-tag>`.
 It runs the original heads route by default with the same artifact, memory limits, contexts, chunk requests,
 sampling, vision and cache settings. For comparison with v2 balanced exact, specify
-`--baseline-modes balanced --baseline-precisions exact`. The default v3 matrix has heads/layers/balanced, exact/fast
+`--baseline-modes balanced --baseline-precisions exact`. The default v4 matrix has heads/layers/balanced, exact/fast
 prefill and requested chunks 4096/8192/16384. Optional experimental placement and separate mixer
-stream choices, exact decoded-cache off control, mixed receiver-driven expert input and forced
+stream choices, exact decoded-cache off control, mixed receiver-driven expert input, direct-gather result views and forced
 host/peer-write/peer-read controls run with otherwise identical settings for each selected precision.
 The script reads **effective** chunk and span from the startup log; a clamped 16384 request is
 not evidence that a 16384-token kernel ran. All matrix runs use the same common context (131072)
 and two configured slots. The target-capacity run is separate and asserts 1048576 available
 positions for each selected precision; it also repeats the short performance measurements at the full capacity.
 Use `--precisions exact` to focus on the exact path; select a measured candidate for the full check
-with `--full-placement compact --full-mixer-stream separate --full-moe-input read` (or omit to keep default controls).
+with `--full-placement compact --full-mixer-stream separate --full-moe-input read --full-moe-result direct-gather` (or omit to keep default controls).
 
 The benchmark exercises exact deterministic token-ID prompts of sizes 512, 20480, 65536, two
 concurrent requests, repeated isolation checks, a retained prefix continuation, vision overlay
@@ -110,10 +129,12 @@ representative natural-text routing workload or quality evaluation.
   unsupported by the device, the raw log may be empty or report an error.
 - `--profile` runs separate exact and fast diagnostic cases with `NINFER_MISTRAL5_PROFILE=1`; their timings are
   not used for uninstrumented performance comparisons, and the profiles appear in server.log.
-- `native-results.json` and the native test logs distinguish test failure from skipped tests.
+- `native-results.json` and the native test logs distinguish test failure from skipped tests. The full-slot native test receives the selected candidate environment and explicit chunk; it fails rather than claiming qualification if startup clamps it.
   A nonzero script exit reports failed cases, matched greedy mismatches, native test failure
   or missed performance targets, so never interpret an output directory alone as success.
 
 If a requested layer mode, precision, transport or chunk does not start, inspect its startup and
 container state logs rather than silently dropping the failed case. A startup capacity check or
 GPU utilization sample alone does not establish that both full contexts actually execute.
+
+The vision check is a smoke test: a nonempty answer and extra prompt tokens against a text-only control, not a semantic image-recognition score. The baseline coverage report explicitly labels unmatched startup geometry as inconclusive. The prefill profile reports actual span splits and host VMM timings.

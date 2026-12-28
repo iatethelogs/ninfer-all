@@ -3,6 +3,7 @@
 #include "models/mistral5/kernels.h"
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
+#include "core/device.h"
 #include "cuda_availability.h"
 #include "ops/coded_bf16.h"
 #include "ops/common/device_tier.h"
@@ -956,8 +957,20 @@ void products(int n, int used, bool tabled = false, int routes = selected, int s
             k::expert_products<G>(layer, share.p(), last - first, local.p(), x.p(), mid.p(),
                                   first ? other.p() : held.p(), workspace.p, n, routes, nullptr);
         }
+        Array<B> fused(pairs * latent);
+        CUDA_CHECK(cudaMemcpyAsync(fused.p(), held.p(), std::size_t(pairs) * latent * sizeof(B),
+                                  cudaMemcpyDeviceToDevice, nullptr));
+        k::RankedGather owners;
+        owners.count = 2;
+        owners.end[0] = half;
+        owners.end[1] = used;
+        owners.rows[1] = other.p();
+        k::gather_ranked_rows<G>(owners, fused.p(), ids.p(), n, routes, nullptr);
+        fused.load();
         k::gather_rows<G>(other.p(), held.p(), ids.p(), half, used, n, routes, nullptr);
         held.load();
+        expect(std::memcmp(fused.host.data(), held.host.data(), held.host.size() * sizeof(B)) == 0,
+               "ranked fused gather differs from per-peer gather");
         expect(std::memcmp(held.host.data(), y.host.data(), held.host.size() * sizeof(B)) == 0,
                "expert-parallel rows differ from one table's");
     }

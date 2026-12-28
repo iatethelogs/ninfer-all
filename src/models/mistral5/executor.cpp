@@ -129,7 +129,12 @@ struct Products {
     // the head's rows; FP16 ones on a card whose wide calls take linear_fp16() (`fp16`).
     DeviceBuffer words;
     // Decoded weight locations belong to this particular device's words buffer.
-    std::vector<std::pair<Weight, std::int64_t>> decoded;
+    struct DecodedSlice {
+        Weight data;
+        int first, rows, cols;
+        std::int64_t offset;
+    };
+    std::vector<DecodedSlice> decoded;
     std::int64_t decoded_end = 0;
     void clear_decoded() {
         decoded.clear();
@@ -356,6 +361,10 @@ struct Core : Products {
     std::unique_ptr<models::WeightReadAhead> ahead;
     bool reads_ahead = false; // the call that runs
     bool prompting   = false; // the call that runs is a prompt's (forward(), forward_pieces())
+    const bool direct_gather_enabled = [] {
+        const char* mode = std::getenv("NINFER_MISTRAL5_MOE_RESULT");
+        return mode && std::string_view(mode) == "direct-gather";
+    }();
 
     // The side stream of fork_experts().
     struct Side {
@@ -975,16 +984,6 @@ struct Core : Products {
             }
             plan_ranges();
         }
-        span_tokens = plan_span();
-        borrows     = growing && (span_tokens > n || kept_tokens < n);
-        if (m.coded) {
-            const std::int64_t band =
-                m.head.coded && !m.head.rank ? std::int64_t(kHeadRows) * hidden : 0;
-            const std::int64_t span = span_tokens > n ? layer_values() : 0;
-            reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
-        }
-        reserve(tokens, span_tokens * sizeof(int));
-        reserve(streams, std::size_t(borrows ? kept_tokens : span_tokens) * span_row);
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * routes * sizeof(int));
@@ -996,7 +995,20 @@ struct Core : Products {
             exchange = std::make_unique<ExpertParallelExchange>(
                 device, input_bytes(int(n)), n * routes * latent * sizeof(B), host, graph_waits,
                 distributed && !host, options.tensor_transport == TensorParallelTransport::PeerRead,
-                input_read);
+                input_read,
+                direct_gather_enabled && distributed && options.tensor_transport == TensorParallelTransport::Auto &&
+                        ranges.size() <= std::size_t(kernels::RankedGather::max_ranks)
+                    ? std::size_t(Executor::kMaxLogitRows) * routes * latent * sizeof(B) : 0);
+            if (direct_gather_enabled && distributed && options.tensor_transport == TensorParallelTransport::Auto &&
+                ranges.size() <= std::size_t(kernels::RankedGather::max_ranks)) {
+                std::size_t direct_ranks = 0;
+                for (std::size_t r = 1; r < device.size(); ++r) {
+                    direct_ranks += exchange->can_expose_part(r);
+                }
+                std::fprintf(stderr,
+                    "Mistral 5: MoE direct-gather verified peers %zu/%zu, root receipts %.2f MiB\n",
+                    direct_ranks, device.size() - 1, double(exchange->device_bytes(0)) / 1048576.0);
+            }
             peers.resize(device.size());
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
@@ -1016,6 +1028,16 @@ struct Core : Products {
             }
             plan_place();
         }
+        // All fixed EP input/receipt slots are now reflected in cudaMemGetInfo. In v3
+        // plan_span ran before these potentially hundreds of MiB were allocated.
+        span_tokens = plan_span();
+        borrows     = growing && (span_tokens > n || kept_tokens < n);
+        if (m.coded) {
+            const std::int64_t span = span_tokens > n ? layer_values() : 0;
+            reserve(words, std::max(root_word_values(), span) * sizeof(B));
+        }
+        reserve(tokens, span_tokens * sizeof(int));
+        reserve(streams, std::size_t(borrows ? kept_tokens : span_tokens) * span_row);
         {
             // The rows that grow later need their memory too (the elastic cache gives it back,
             // but what else the device holds must leave room for all of them), and the device
@@ -1561,8 +1583,14 @@ struct Core : Products {
         // A wide chunk borrows its workspace with its rows (borrowed_bytes()).
         const std::uint64_t borrowed =
             growing ? borrowed_bytes(chunk) + kKvHeadroom : chunk * std::uint64_t(span_row);
+        // These are still to be allocated after choosing the span. For a multi-chunk
+        // elastic span, its full residual rows are a loan, but kept rows remain resident.
+        const std::uint64_t fixed_words = model.coded
+            ? std::uint64_t(std::max(root_word_values(), layer_values())) * sizeof(B) : 0;
+        const std::uint64_t fixed_rows = std::uint64_t(growing ? kept_tokens : chunk) * span_row;
         const std::uint64_t fixed = launch_reserve() + borrowed + 2 * transfer_slot() * held +
-                                    options.expert_cache_bytes.value_or(0);
+                                    options.expert_cache_bytes.value_or(0) + fixed_words +
+                                    fixed_rows + 65536U * sizeof(int);
         if (free <= fixed) { return chunk; }
         const PromptSpanMemory memory =
             span_memory(growing, options.expert_cache_bytes, free - fixed, expert_slots() * held);
@@ -1579,9 +1607,38 @@ struct Core : Products {
     // Three independent hidden-width slots, a latent vector and the larger of the mixer, dense and
     // routed MLP workspaces of a call of `tokens`. Reuse starts at a stream boundary. The mixer
     // rounds its projections' tokens up to whole spans.
+    static std::size_t dsa_scratch_bytes(std::size_t tokens) {
+        const auto projected = tokens * (2 * attention_width + 512 + 128 + G::index_heads + index_q);
+        const auto partials = std::min(tokens, std::size_t(kernels::piece_tokens)) *
+                              kernels::attention_parts<G> * sizeof(float);
+        return (projected + 7 * 16) * sizeof(B) + 16 + partials;
+    }
+
+    static std::size_t gdp_scratch_bytes(std::size_t tokens) {
+        const auto projected = tokens * (gdp_q + gdp_k + gdp_v + gdp_beta + heads + 2 * gdp_out);
+        return (projected + 6 * 16) * sizeof(B) +
+               kernels::span_workspace_bytes<G>(int(tokens));
+    }
+
     std::size_t scratch_bytes(std::size_t tokens) const {
-        return tokens * (3 * hidden + latent + routes * (width + latent)) * sizeof(B) +
-               kernels::span_workspace_bytes<G>(1);
+        const auto pairs = tokens * routes * (width + latent) * sizeof(B);
+        const auto work = std::max({pairs, tokens * G::mlp * sizeof(B),
+                                     dsa_scratch_bytes(tokens), gdp_scratch_bytes(tokens),
+                                     // advance_draft: two hidden inputs, projected row or KV.
+                                     tokens * (2 * hidden + std::max(hidden, 640)) * sizeof(B)});
+        const auto base = tokens * (3 * hidden + latent) * sizeof(B);
+        // Keep the legacy normal-route allocation as a lower bound. Low route counts must
+        // nevertheless fit dense, DSA and GDP projections, including the full recurrence scan.
+        const auto legacy = base + pairs + kernels::span_workspace_bytes<G>(1);
+        // MTP's draft step uses one more hidden row, and a narrow fork must have a disjoint
+        // tail for routed expert products while the mixer/FFN uses the front.
+        const auto few = std::min(tokens, std::size_t(kernels::projection_tokens));
+        const auto narrow_work = std::max({dsa_scratch_bytes(few), gdp_scratch_bytes(few),
+                                           few * G::mlp * sizeof(B), few * 2 * hidden * sizeof(B),
+                                           few * routes * (width + latent) * sizeof(B)});
+        const auto narrow = few * (4 * hidden + latent) * sizeof(B) + narrow_work +
+                            few * (2 * latent + routes * (width + latent)) * sizeof(B) + 32;
+        return std::max({legacy, base + work, narrow});
     }
 
     // What a prompt call of `n` tokens borrows: its residual rows and, for a chunk wider than
@@ -1676,6 +1733,12 @@ struct Core : Products {
         }
     }
 
+    std::int64_t root_word_values() const {
+        const auto band = model.head.encoded() && !model.head.rank
+            ? std::int64_t(kHeadRows) * hidden : 0;
+        return std::max(model.coded_values, band);
+    }
+
     // The most values of one layer's coded matrices.
     std::int64_t layer_values() const {
         std::int64_t most = 0;
@@ -1699,7 +1762,7 @@ struct Core : Products {
         if (!model.coded || !options.wide_spans) { return chunk; }
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t words = std::uint64_t(layer_values()) * sizeof(B);
+        const std::uint64_t words = std::uint64_t(std::max(layer_values(), root_word_values())) * sizeof(B);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
             const std::uint32_t tokens = std::min({options.max_context, chunks * chunk, 65536U});
             if (tokens <= chunk) { continue; }
@@ -1714,6 +1777,11 @@ struct Core : Products {
     const B* words_of(const Matrix& w, int first, int rows, int cols) {
         auto* base                = static_cast<B*>(words.p);
         const std::int64_t values = std::int64_t(rows) * cols;
+        if (!base || first < 0 || rows <= 0 || cols <= 0 ||
+            (std::int64_t(first) + rows) * cols > w.values ||
+            std::uint64_t(values) > words.bytes / sizeof(B)) {
+            throw std::logic_error("Mistral 5: insufficient decoded matrix workspace or invalid slice");
+        }
         const auto decode         = [&](B* to) {
             prefill_profile::Scope timing("matrix_decode", stream, std::size_t(values) * sizeof(B));
             kernels::decode(w, first, rows, cols, to, stream);
@@ -1723,16 +1791,17 @@ struct Core : Products {
             decode(base);
             return base;
         }
-        for (const auto& [data, at] : decoded) {
-            if (data == w.data) { return base + at; }
+        for (const auto& slice : decoded) {
+            if (slice.data == w.data && slice.first == first && slice.rows == rows &&
+                slice.cols == cols) { return base + slice.offset; }
         }
         if ((decoded_end + values) * std::int64_t(sizeof(B)) > std::int64_t(words.bytes)) {
             clear_decoded();
         }
         decode(base + decoded_end);
-        decoded.emplace_back(w.data, decoded_end);
+        decoded.push_back({w.data, first, rows, cols, decoded_end});
         decoded_end += values;
-        return base + decoded.back().second;
+        return base + decoded.back().offset;
     }
 
     // Dense projections run on the entry device. Volta and Turing keep FP16, and the A100 class
@@ -2379,8 +2448,9 @@ struct Core : Products {
                              n * routes, stream);
         }
         const int* held = ids;
+        const bool early = !ranges.empty() && fused_expert_gather(n);
         if (!ranges.empty()) {
-            send_experts(l, down, ids, n);
+            if (!early) { send_experts(l, down, ids, n); }
             held = static_cast<int*>(local.p);
             ops::gguf::moe_local_experts(ids, n * routes, 0, int(ranges[0].second),
                                          static_cast<int*>(local.p), stream);
@@ -2392,6 +2462,9 @@ struct Core : Products {
                                        ? std::span(&input, 1)
                                        : std::span<const ExpertDelivery::Input>());
         }
+        // Only the root's independent route/host service was moved up. The later
+        // routed_experts() still waits for every product before combining.
+        if (early) { send_experts(l, down, ids, n); }
     }
 
     // Before a graph launch (ExpertDelivery::settle).
@@ -2446,6 +2519,20 @@ struct Core : Products {
     // Rank 0's half of a call's exchange (routed_experts() collects it): the call's latent rows
     // and routes go to every other device, which computes the rows of its experts' pairs on its
     // own stream and replies with them.
+    bool fused_expert_gather(int n) const {
+        // The large, exact non-prompt branch-scoring path may also need a peer view
+        // when direct-gather was selected; bounded decode/verification stay copied.
+        const bool wide = n >= 256 && (prompting || (direct_gather_enabled &&
+                                                    n > int(Executor::kMaxLogitRows)));
+        return wide && (distributed_attention || distributed_recurrence) &&
+               ranges.size() <= std::size_t(kernels::RankedGather::max_ranks);
+    }
+
+    bool direct_expert_gather(std::size_t rank, int n) const {
+        return direct_gather_enabled && fused_expert_gather(n) &&
+               options.tensor_transport == TensorParallelTransport::Auto && exchange->can_expose_part(rank);
+    }
+
     void send_experts(const Layer& l, const B* down, const int* ids, int n) {
         prefill_profile::Section profile("moe");
         const std::size_t pairs = std::size_t(n) * routes, rows = n * latent * sizeof(B);
@@ -2479,7 +2566,8 @@ struct Core : Products {
                                                 static_cast<B*>(exchange->part(r)), peer.grouping(), n,
                                                 routes, peer.stream, fast_experts);
                 }
-                exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+                exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream,
+                                direct_expert_gather(r, n));
                 continue;
             }
             // A narrow call's input reaches the CPU's share of its misses, whose rows join the
@@ -2496,7 +2584,8 @@ struct Core : Products {
                 kernels::take_rows<G>(c.products, static_cast<B*>(exchange->part(r)), c.cached_ids,
                                       c.missing_ids, c.cpu, n, routes, peer.stream);
             }
-            exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
+            exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream,
+                                direct_expert_gather(r, n));
         }
     }
 
@@ -2737,11 +2826,7 @@ struct Core : Products {
                 holder.positions = DeviceBuffer(kernels::projection_tokens * sizeof(int));
                 // q, k, v, index k/weights/q, attention output (each padded to 16 B words)
                 // plus the split-softmax partials for the largest narrow call.
-                const auto projected =
-                    n * (2 * attention_width + 512 + 128 + G::index_heads + index_q);
-                const auto partials = std::min(n, std::size_t(kernels::piece_tokens)) *
-                                      kernels::attention_parts<G> * sizeof(float);
-                mixer_bytes = (projected + 7 * 16) * sizeof(B) + 16 + partials;
+                mixer_bytes = dsa_scratch_bytes(n);
                 if (index_rows) {
                     holder.attention_scores = DeviceBuffer(index_score_bytes());
                     holder.attention_top    = DeviceBuffer(index_top_bytes());
@@ -2749,9 +2834,7 @@ struct Core : Products {
             }
             if (gdp) {
                 // All q/k/v/decay/gate projections, output and the span scan workspace.
-                const auto projected = n * (gdp_q + gdp_k + gdp_v + gdp_beta + heads + 2 * gdp_out);
-                mixer_bytes = std::max(mixer_bytes, (projected + 6 * 16) * sizeof(B) +
-                                                        kernels::span_workspace_bytes<G>(int(n)));
+                mixer_bytes = std::max(mixer_bytes, gdp_scratch_bytes(n));
             }
             if (mixer_bytes) { holder.attention_scratch = DeviceBuffer(mixer_bytes); }
         }
@@ -2798,10 +2881,26 @@ struct Core : Products {
             }
             if (!ranges.empty()) {
                 const auto parts = exchange->collect(stream);
-                for (std::size_t r = 1; r < peers.size(); ++r) {
-                    kernels::gather_rows<G>(static_cast<const B*>(parts[r - 1]), products, ids,
-                                            int(ranges[r].first), int(ranges[r].second), n, routes,
-                                            stream);
+                if (fused_expert_gather(n)) {
+                    kernels::RankedGather owners;
+                    owners.count = int(ranges.size());
+                    bool direct = false;
+                    for (std::size_t r = 0; r < ranges.size(); ++r) {
+                        owners.end[r] = int(ranges[r].second);
+                        if (!r) { continue; }
+                        owners.rows[r] = static_cast<const B*>(parts[r - 1]);
+                        direct |= parts[r - 1] == exchange->part(r);
+                    }
+                    // When a verified peer part is exposed this timing includes remote loads,
+                    // not a full slab copy. The exact byte count depends on GPU-resident routing.
+                    prefill_profile::Scope gather(direct ? "moe_direct_gather" : "moe_ranked_gather", stream);
+                    kernels::gather_ranked_rows<G>(owners, products, ids, n, routes, stream);
+                } else {
+                    for (std::size_t r = 1; r < peers.size(); ++r) {
+                        kernels::gather_rows<G>(static_cast<const B*>(parts[r - 1]), products, ids,
+                                                int(ranges[r].first), int(ranges[r].second), n, routes,
+                                                stream);
+                    }
                 }
             }
             kernels::combine<G>(l, products, share, sum, n, routes, stream);
@@ -3202,7 +3301,9 @@ struct Core : Products {
     // about 0.15 s. With host or disk experts only the products run here, not the experts'
     // transfer.
     void load_prompt_kernels() {
-        const int n = int(std::min(options.prefill_chunk, options.max_context - 1));
+        const int n = int(std::min(delivery ? kept_tokens : options.prefill_chunk,
+                                   options.max_context - 1));
+        if (!n) { return; }
         if (!delivery) {
             const int from = std::min(int(options.max_context) - n, 2 * index_top);
             // Warmup starts past position zero, before any request has been granted KV pages.
@@ -3283,10 +3384,24 @@ struct Core : Products {
         return trail_at(s.trail_offset);
     }
 
+    // Validate the entire logical span before any split can advance a real sequence.
+    void validate_step(std::uint32_t position, Tokens input, std::uint32_t rows,
+                       std::uint32_t first = 0) const {
+        if (input.empty() || input.size() > span_tokens ||
+            rows > (input.size() - 1) % options.prefill_chunk + 1 ||
+            first > Executor::kMaxLogitRows || rows > Executor::kMaxLogitRows - first ||
+            position > options.max_context || input.size() > options.max_context - position ||
+            std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
+            throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
+        }
+    }
+
     // A prompt step: where its calls share their misses, one of more than kSharedTokens and up to
     // kSharedPrompt tokens as two calls.
     void prompt(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0) {
         const auto& seq = sequences.at(slot);
+        if (seq.proposed) { throw std::invalid_argument("Mistral 5: uncommitted verification"); }
+        validate_step(seq.position, input, rows, first);
         const auto call = std::size_t(kSharedTokens);
         if (input.size() > call && input.size() <= kSharedPrompt && rows <= call &&
             seq.next_image == seq.items.size() && shares_misses()) {
@@ -3299,6 +3414,7 @@ struct Core : Products {
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
               bool verifies = false) {
         auto& seq = sequences.at(slot);
+        validate_step(seq.position, input, rows, first);
         if (input.size() > options.prefill_chunk && input.size() <= span_tokens &&
             seq.next_image < seq.items.size()) {
             for (; input.size() > options.prefill_chunk;
@@ -3306,13 +3422,15 @@ struct Core : Products {
                 step(slot, input.first(options.prefill_chunk), 0);
             }
         }
-        if (input.empty() || input.size() > span_tokens ||
-            rows > (input.size() - 1) % options.prefill_chunk + 1 || first + rows > Executor::kMaxLogitRows ||
-            input.size() > options.max_context - seq.position ||
-            std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
-            throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
-        }
+        const bool profiled = prompting && prefill_profile::enabled();
+        using HostClock = std::chrono::steady_clock;
+        const auto now = [&] { return profiled ? HostClock::now() : HostClock::time_point{}; };
+        const auto elapsed = [](auto from, auto to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
+        const auto start = now();
         back(seq, seq.position + std::uint32_t(input.size()));
+        const auto backed_at = now();
         GrowableRegion borrowed;
         Loan loan{*this, borrowed};
         if (borrows && input.size() > kept_tokens) {
@@ -3328,6 +3446,11 @@ struct Core : Products {
                 // The cache cannot lend a span's rows now: its halves (whole chunks) as spans whose
                 // rows it may lend, down to chunk by chunk, which compute the same bits.
                 const std::size_t half = half_span(input.size(), options.prefill_chunk);
+                if (profiled) {
+                    std::fprintf(stderr,
+                        "mistral5-profile span_split slot=%u tokens=%zu first=%zu back_ms=%.3f loan_ms=%.3f\n",
+                        slot, input.size(), half, elapsed(start, backed_at), elapsed(backed_at, now()));
+                }
                 step(slot, input.first(half), 0);
                 step(slot, input.subspan(half), rows, first, verifies);
                 return;
@@ -3337,6 +3460,7 @@ struct Core : Products {
                                             "of a prompt chunk; lower --prefill-chunk");
             }
         }
+        const auto loan_at = now();
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
         std::array<int, kSpanChunks> at{};
@@ -3362,7 +3486,7 @@ struct Core : Products {
                 run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : TrailRef{}}}, n,
                     int(seq.position) + n, int(rows), int(first));
             };
-            if (prompting && prefill_profile::enabled()) {
+            if (profiled) {
                 // Capture per-rank host-service counters alongside CUDA stream timings. These
                 // count actual bytes scheduled by expert delivery, not activation staging.
                 std::vector<ExpertDeliveryStats> before(device.size());
@@ -3402,7 +3526,15 @@ struct Core : Products {
             span_rows      = nullptr;
             prompt_scratch = nullptr;
         }
+        const auto before_return = now();
         give_back(borrowed);
+        if (profiled) {
+            const auto finish = now();
+            std::fprintf(stderr,
+                "mistral5-profile host_step slot=%u position=%u tokens=%d back_ms=%.3f loan_ms=%.3f return_ms=%.3f total_ms=%.3f\n",
+                slot, seq.position, n, elapsed(start, backed_at), elapsed(backed_at, loan_at),
+                elapsed(before_return, finish), elapsed(start, finish));
+        }
         sealed_by(seq, seq.position, std::uint32_t(n));
         seq.position += std::uint32_t(input.size());
     }
@@ -4041,7 +4173,20 @@ void Executor::forward_prompt_branches(std::uint32_t slot, Tokens prompt, Tokens
 
 void Executor::forward_pieces(std::span<const Piece> pieces) {
     (*impl_)([&](auto& p) {
+        std::vector<std::uint32_t> positions;
+        positions.reserve(p.sequences.size());
+        for (const auto& seq : p.sequences) { positions.push_back(seq.position); }
         std::uint32_t row = 0;
+        for (const auto& piece : pieces) {
+            if (piece.sequence >= positions.size() || p.sequences[piece.sequence].proposed) {
+                throw std::invalid_argument("Mistral 5: invalid prompt piece slot");
+            }
+            auto& at = positions[piece.sequence];
+            p.validate_step(at, piece.tokens, piece.logits ? 1 : 0, row);
+            at += std::uint32_t(piece.tokens.size());
+            row += piece.logits;
+        }
+        row = 0;
         p.prompting       = true;
         try {
             for (const auto& piece : pieces) {
@@ -4075,6 +4220,28 @@ Tensor Executor::logits(std::uint32_t rows) const {
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
                      std::span<float> confidence, float floor, bool joint) {
     (*impl_)([&](auto& p) {
+        if (slots.empty()) {
+            if (!anchors.empty()) { throw std::invalid_argument("Mistral 5: invalid draft anchors"); }
+            return;
+        }
+        if (!p.model.mtp || !steps || steps > p.options.mtp_tokens ||
+            anchors.size() != slots.size() || slots.size() > p.sequences.size() ||
+            drafts.size() / steps < slots.size() || confidence.size() / steps < slots.size()) {
+            throw std::invalid_argument("Mistral 5: invalid draft dimensions");
+        }
+        std::vector<bool> seen(p.sequences.size(), false);
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto slot = slots[i];
+            if (slot >= p.sequences.size() || seen[slot] || anchors[i] < 0 || anchors[i] >= vocab) {
+                throw std::invalid_argument("Mistral 5: invalid draft slot or anchor");
+            }
+            const auto& seq = p.sequences[slot];
+            if (!seq.position || seq.proposed || seq.position > p.options.max_context ||
+                steps > p.options.max_context - seq.position) {
+                throw std::invalid_argument("Mistral 5: invalid draft context");
+            }
+            seen[slot] = true;
+        }
         const std::size_t most = p.draft_rows();
         for (std::size_t i = 0; i < slots.size(); i += most) {
             const std::size_t n = std::min(most, slots.size() - i);

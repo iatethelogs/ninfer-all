@@ -98,6 +98,9 @@ Replies group(Engine& engine, const std::string& scenario, const Tokens& a, cons
                 "output did not reach requested length");
         const auto expected = replies.empty() ? a.size() : b.size();
         require(result.prompt.prompt_tokens == expected, "input was truncated");
+        if (std::getenv("NINFER_MISTRAL5_TEST_MTP")) {
+            require(result.speculative.rounds > 0, "MTP qualification did not execute a round");
+        }
         const auto& t = result.timings;
         std::cout << nlohmann::json{{"scenario", scenario},
                                     {"slot", replies.size()},

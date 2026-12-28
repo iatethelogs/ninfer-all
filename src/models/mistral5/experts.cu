@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
@@ -985,6 +986,18 @@ __global__ void gather_kernel(const uint4* from, uint4* to, const int* ids, int 
     to[i]       = from[i];
 }
 
+template <class G>
+__global__ void gather_ranked_kernel(RankedGather ranks, uint4* to, const int* ids) {
+    const int p = blockIdx.x, e = ids[p];
+    if (e < ranks.end[0]) { return; }
+    int owner = 1;
+    while (owner < ranks.count && e >= ranks.end[owner]) { ++owner; }
+    if (owner == ranks.count) { return; }
+    const auto* from = reinterpret_cast<const uint4*>(ranks.rows[owner]);
+    const int i = p * (G::latent / 8) + threadIdx.x;
+    to[i] = from[i];
+}
+
 // Volta's FP32 products of the pairs' rows to BF16, squared ReLU first for the up products.
 template <bool Up>
 __global__ void volta_round_kernel(const float4* from, uint2* to, std::int64_t quads) {
@@ -1213,6 +1226,17 @@ void gather_rows(const B* rows, B* products, const int* ids, int first, int last
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class G>
+void gather_ranked_rows(RankedGather ranks, B* products, const int* ids, int n, int routes,
+                        cudaStream_t stream) {
+    if (ranks.count < 2 || ranks.count > RankedGather::max_ranks) {
+        throw std::invalid_argument("Mistral 5: invalid ranked gather size");
+    }
+    gather_ranked_kernel<G><<<n * routes, G::latent / 8, 0, stream>>>(
+        ranks, reinterpret_cast<uint4*>(products), ids);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 namespace {
 
 __global__ void map_kernel(int* __restrict__ ids, const int* __restrict__ map, int count) {
@@ -1373,6 +1397,7 @@ void grouped_experts(const Layer& l, const void* const* table, int count, const 
     template void take_rows<G>(const void*, B*, const int*, const int*, const int*, int, int,     \
                                cudaStream_t);                                                     \
     template void gather_rows<G>(const B*, B*, const int*, int, int, int, int, cudaStream_t);     \
+    template void gather_ranked_rows<G>(RankedGather, B*, const int*, int, int, cudaStream_t);     \
     template void narrow_experts<G>(const Layer&, const void* const*, int, const int*, const B*,  \
                                     B*, B*, int, int, cudaStream_t);                              \
     template std::size_t expert_workspace_bytes<G>(int, int);                                     \

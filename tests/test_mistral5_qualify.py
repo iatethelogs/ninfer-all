@@ -41,7 +41,7 @@ class QualificationTest(unittest.TestCase):
                                   baseline_image=None, full_chunk=4096, quick=False,
                                   memory_limit="56g")
         cases = list(Q.matrix(args))
-        self.assertEqual(len(cases), 34)
+        self.assertEqual(len(cases), 36)
         self.assertEqual(len({case.key for case in cases}), len(cases))
         for case in cases:
             flags = Q.server_args(args, case)
@@ -103,6 +103,16 @@ class QualificationTest(unittest.TestCase):
                    case("same", {**row, "output_digest": "b"}),
                    case("mismatch", {**row, "output_digest": "x"})]
         self.assertEqual([r["case"] for r in Q.compare_outputs(results)], ["mismatch"])
+
+    def test_unmatched_baseline_is_inconclusive(self):
+        row = dict(fast=False, context=524288, effective_chunk=4096, effective_span=4096,
+                   scenario="single", repeat=0, slot=0, prompt_digest="a", output_tokens=32)
+        old = {"key": "old", "config": {"label": "original"}, "status": "pass", "rows": [row]}
+        other = {"key": "now", "config": {"label": "v4"}, "status": "pass",
+                 "rows": [{**row, "effective_span": 8192}]}
+        self.assertEqual(Q.baseline_coverage([old, other])[0]["status"], "inconclusive")
+        other["rows"] = [row]
+        self.assertEqual(Q.baseline_coverage([old, other])[0]["status"], "matched")
 
     def test_png_is_valid(self):
         with tempfile.TemporaryDirectory() as tmp:

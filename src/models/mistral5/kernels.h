@@ -142,6 +142,17 @@ std::size_t gguf_workspace_bytes(int n, int routes);
 template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
                  int routes, cudaStream_t stream);
+// Fixed-size kernel argument (no device allocation or host/device metadata upload). Each pair
+// looks up its single owner; root-owned rows are already in products and remain untouched.
+struct RankedGather {
+    static constexpr int max_ranks = 16;
+    int count = 0;
+    int end[max_ranks]{};
+    const B* rows[max_ranks]{};
+};
+template <class G>
+void gather_ranked_rows(RankedGather ranks, B* products, const int* ids, int n, int routes,
+                        cudaStream_t stream);
 // ids[i] = map[ids[i]] for the `count` IDs: a hot placement's numbering of a call's routes.
 void map_ids(int* ids, const int* map, int count, cudaStream_t stream);
 // The CPU's product rows of the pairs that neither `cached` nor `missing` names, where *cpu says

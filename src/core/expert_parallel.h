@@ -64,10 +64,13 @@ public:
     // `prefer_peer_read` prefers receiver-issued copies when both directions are available.
     // `prefer_input_read` independently prefers reads for the broadcast only, leaving
     // replies as writes so each peer can send its part without serializing them on the root.
+    // `view_receipt_bytes`, if nonzero, narrows only verified direct-view peers' root receipts;
+    // callers MUST expose any larger reply for those peers. Other ranks retain full receipts.
     ExpertParallelExchange(const DeviceContext& context, std::size_t input_bytes,
                            std::size_t part_bytes, bool force_staged = false,
                            bool graph_waits = false, bool prefer_peer = false,
-                           bool prefer_peer_read = false, bool prefer_input_read = false);
+                           bool prefer_peer_read = false, bool prefer_input_read = false,
+                           std::size_t view_receipt_bytes = 0);
     ~ExpertParallelExchange();
 
     ExpertParallelExchange(const ExpertParallelExchange&)            = delete;
@@ -89,10 +92,16 @@ public:
     // Rank 0's receive buffer for this peer, also used by the mapped decode transport.
     [[nodiscard]] void* received(std::size_t rank) const { return peers_.at(rank).received.p; }
 
-    void reply(std::size_t rank, std::size_t bytes, std::size_t slot, cudaStream_t stream);
+    // A caller whose root kernel consumes only some product rows may keep the peer's
+    // ordinary part allocation in place instead of copying the whole slab. Only legal
+    // when verified root peer loads are available, and the next send must follow all
+    // consumers exactly as it follows ordinary collect consumers.
+    [[nodiscard]] bool can_expose_part(std::size_t rank) const;
+    void reply(std::size_t rank, std::size_t bytes, std::size_t slot, cudaStream_t stream,
+               bool expose_part = false);
     // Rank 0, after every other rank's reply: `stream`, the one `send` took or one that follows it,
     // waits for the replies. out[r - 1] is rank r's part, device memory of rank 0 that holds it
-    // until the next call.
+    // until the next call (or a verified peer part view if requested in reply).
     [[nodiscard]] std::vector<void*> collect(cudaStream_t stream);
 
     // Device bytes the exchange holds on `rank`.
@@ -115,6 +124,8 @@ private:
         std::array<std::array<unsigned long long, kLinkPipelineDepth>, 2> drained_capture{};
         DeviceBuffer input, part; // on the peer
         DeviceBuffer received;    // on rank 0
+        bool root_reads_peer   = false;             // verified root-issued peer loads
+        bool expose_part       = false;             // this reply leaves its data on the peer
         bool reply_waits        = false;             // for `collect` to receive it
         std::size_t reply_bytes = 0, reply_slot = 0; // of that reply
     };

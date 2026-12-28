@@ -94,6 +94,9 @@ int main() {
         options.expert_residency            = ExpertResidency::Host;
         options.hybrid_experts.host_bytes   = 32ULL << 30;
         options.hybrid_experts.locked_bytes = 8ULL << 30;
+        if (const char* n = std::getenv("NINFER_MISTRAL5_TEST_EXPERTS_PER_TOKEN")) {
+            options.hybrid_experts.experts_per_token = std::uint32_t(std::stoul(n));
+        }
         options.embedding_residency         = EmbeddingResidency::Host;
         options.kv_cache                    = KvCacheStorage::Fp8E4M3Row256;
         options.max_concurrency             = 2;
@@ -167,6 +170,14 @@ int main() {
             require(e.memory().kv_grows && e.options().prefill_chunk > 2048,
                     "startup did not retain a wide VMM-backed prefill chunk");
         }
+        if (std::getenv("NINFER_MISTRAL5_TEST_CHUNK")) {
+            require(e.options().prefill_chunk == options.prefill_chunk,
+                    "requested qualification chunk was clamped at startup");
+        }
+        if (std::getenv("NINFER_MISTRAL5_TEST_MTP")) {
+            require(e.draft_tokens() > 0 && e.verify_tokens() > 0,
+                    "MTP qualification silently disabled drafting");
+        }
         if (fixed) { require(!e.memory().kv_grows, "fixed cache unexpectedly grew"); }
         // Identify the actual DSA owner, not a rank that only has local GDP state.
         const auto remote = std::ranges::find_if(built.instance->model->layers, [](const auto& l) {
@@ -197,6 +208,44 @@ int main() {
                   << ", remote backed bytes " << initial << " -> " << one << " -> " << two << '\n';
         if (!long_run) {
             Image a(e, 0), b(e, 1);
+            // Validate every token before splitting a prompt, even when CPU miss sharing
+            // would turn a 100-token prompt into two calls.
+            auto reject_prompt = [&](auto&& fn) {
+                bool bad = false;
+                try { fn(); } catch (const std::invalid_argument&) { bad = true; }
+                require(bad && e.position(0) == a_len && e.position(1) == b_len,
+                        "invalid prompt or draft partially advanced a slot");
+            };
+            std::vector<int> bad_tokens(100, 1);
+            bad_tokens.back() = -1;
+            reject_prompt([&] { e.forward(0, bad_tokens, 1); });
+            // Exercise the long image-split preflight without running an invalid media item.
+            // If validation ran after the first chunk, it would touch the synthetic item.
+            if (e.prompt_step() > e.options().prefill_chunk &&
+                e.options().max_context - a_len > e.options().prefill_chunk) {
+                ninfer::models::qwen3_5::PreparedPromptData media;
+                media.vision_items.resize(1);
+                e.set_media(0, media);
+                std::vector<int> malformed(e.options().prefill_chunk + 1, 1);
+                malformed.back() = -1;
+                reject_prompt([&] { e.forward(0, malformed, 1); });
+                e.set_media(0, ninfer::models::qwen3_5::PreparedPromptData{});
+            }
+            const std::array<int, 1> valid{1}, invalid{-1};
+            const std::array<Piece, 2> pieces{{{0, valid, false}, {1, invalid, true}}};
+            reject_prompt([&] { e.forward_pieces(pieces); });
+            if (e.draft_tokens()) {
+                std::array<int, 2> drafts{};
+                std::array<float, 2> confidence{};
+                reject_prompt([&] { e.draft(slots, anchors, e.draft_tokens() + 1, drafts, confidence); });
+                reject_prompt([&] { e.draft(std::array<unsigned, 2>{0, 0}, anchors, 1, drafts, confidence); });
+                e.draft(slots, anchors, 1, drafts, confidence);
+                require(std::ranges::all_of(drafts, [](int id) { return id >= 0; }) &&
+                        std::ranges::all_of(confidence, [](float p) { return p >= 0 && p <= 1; }),
+                        "actual MTP draft failed");
+                a.restore(e, 0);
+                b.restore(e, 1);
+            }
             // Reject malformed images before granting or writing any cache pages. An untouched
             // neighbour must still produce the same logits after either rejection.
             auto reject = [&](Snapshot bad, std::size_t bytes) {

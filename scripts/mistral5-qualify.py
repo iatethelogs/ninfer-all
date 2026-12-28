@@ -51,10 +51,11 @@ class Case:
     mixer_stream: str = 'default'
     holder_cache: str = 'auto'
     moe_input: str = 'write'
+    moe_result: str = 'copy'
 
     @property
     def key(self):
-        return f"{self.label}-{self.mode}-{'fast' if self.fast else 'exact'}-{self.chunk}-{self.context}-{self.transport}" + ("-profile" if self.profile else "") + ("-compact" if self.placement == "compact" else "") + ("-separate" if self.mixer_stream == "separate" else "") + ("-no-word-cache" if self.holder_cache == "off" else "") + ("-moe-pull" if self.moe_input == "read" else "")
+        return f"{self.label}-{self.mode}-{'fast' if self.fast else 'exact'}-{self.chunk}-{self.context}-{self.transport}" + ("-profile" if self.profile else "") + ("-compact" if self.placement == "compact" else "") + ("-separate" if self.mixer_stream == "separate" else "") + ("-no-word-cache" if self.holder_cache == "off" else "") + ("-moe-pull" if self.moe_input == "read" else "") + ("-direct-gather" if self.moe_result == "direct-gather" else "")
 
 
 def prompt(count, seed):
@@ -209,6 +210,8 @@ def serve(args, case, case_dir):
         cmd += ["-e", "NINFER_MISTRAL5_HOLDER_WORD_CACHE=off"]
     if case.moe_input == "read":
         cmd += ["-e", "NINFER_MISTRAL5_MOE_INPUT=read"]
+    if case.moe_result == "direct-gather":
+        cmd += ["-e", "NINFER_MISTRAL5_MOE_RESULT=direct-gather"]
     cmd += [case.image] + server_args(args, case)
     (case_dir / "command.json").write_text(json.dumps(cmd, indent=2))
     cidfile = case_dir / "container-id"
@@ -243,6 +246,9 @@ def serve(args, case, case_dir):
         if case.mode != "heads" and case.transport != "host":
             require("MoE activation exchange pinned-host staging: 0.00 MiB" in initial,
                     "fully connected topology did not use all-direct MoE transport")
+        if case.moe_result == "direct-gather" and case.transport == "auto":
+            direct = re.search(r"MoE direct-gather verified peers (\d+)/(\d+)", initial)
+            require(direct and int(direct[1]) > 0, "direct-gather case did not verify any peer views")
         yield url, cid, chunk, span, load
     finally:
         try:
@@ -335,7 +341,15 @@ def image_check(url, image):
     message = response["choices"][0]["message"]
     require(message.get("content") or message.get("reasoning_content") or message.get("reasoning"),
             "vision response is empty")
-    return response
+    # This proves media expands the prompt, not that the vision tower describes it correctly.
+    text = api(url, "/v1/chat/completions", {
+        "model": models[0]["id"], "temperature": 0, "max_tokens": 1,
+        "messages": [{"role": "user", "content": "Briefly describe this image."}]
+    })
+    require(response["usage"]["prompt_tokens"] > text["usage"]["prompt_tokens"],
+            "vision prompt did not contain extra media tokens")
+    return {"response": response, "text_only_prompt_tokens": text["usage"]["prompt_tokens"],
+            "media_expansion_smoke": "pass"}
 
 
 PHASE_METRICS = (
@@ -357,10 +371,26 @@ def phase_metrics(url):
 def phase_delta(before, after):
     prefill, prompt_s, decoded, decode_s = (after[key] - before[key] for key in PHASE_METRICS)
     require(min(prefill, prompt_s, decoded, decode_s) >= 0, "phase counter reset")
+    require(not prefill or prompt_s > 0, "prefill counter advanced without execution time")
+    require(not decoded or decode_s > 0, "decode counter advanced without execution time")
     return {"engine_prefill_tokens": prefill, "engine_prefill_seconds": prompt_s,
             "engine_decode_tokens": decoded, "engine_decode_seconds": decode_s,
             "engine_prefill_tok_s": prefill / prompt_s if prompt_s else 0,
             "engine_decode_tok_s": decoded / decode_s if decode_s else 0}
+
+
+def wait_phase_metrics(url, before, expected_prefill, output, clients):
+    deadline = time.monotonic() + 5.0
+    while True:
+        after = phase_metrics(url)
+        phases = phase_delta(before, after)
+        if (phases["engine_prefill_tokens"] == expected_prefill and
+                clients * (output - 1) <= phases["engine_decode_tokens"] <= clients * output):
+            return after
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"unmatched phase counters: expected prefill {expected_prefill}, "
+                               f"decode {clients*(output-1)}..{clients*output}, got {phases}")
+        time.sleep(0.1)
 
 
 def rows_for(case, chunk, span, args, url):
@@ -371,9 +401,9 @@ def rows_for(case, chunk, span, args, url):
         a, b = prompt(size, 17 + repeat), prompt(size, 91 + repeat)
         before = phase_metrics(url)
         single = completion(url, a, args.output)
-        middle = phase_metrics(url)
+        middle = wait_phase_metrics(url, before, size, args.output, 1)
         pair, wall = concurrent(url, (a, b), args.output)
-        after = phase_metrics(url)
+        after = wait_phase_metrics(url, middle, 2 * size, args.output, 2)
         for label, results, total, phases in (
             ("single", [single], single["wall_seconds"], phase_delta(before, middle)),
             ("parallel", pair, wall, phase_delta(middle, after)),
@@ -421,7 +451,11 @@ def safety_checks(args, url, full):
 
 def matrix(args):
     for mode, fast, chunk in itertools.product(args.modes, args.precisions, args.chunks):
-        yield Case(args.image, "v3", mode, fast == "fast", chunk, args.common_context)
+        yield Case(args.image, "v4", mode, fast == "fast", chunk, args.common_context)
+        if (args.quick and mode == "balanced" and
+                getattr(args, "full_moe_result", "copy") == "direct-gather"):
+            yield Case(args.image, "v4", mode, fast == "fast", chunk, args.common_context,
+                       moe_result="direct-gather")
         if (args.baseline_image and mode in getattr(args, "baseline_modes", ("heads",))
                 and fast in getattr(args, "baseline_precisions", ("exact", "fast"))):
             yield Case(args.baseline_image, "original", mode, fast == "fast", chunk, args.common_context)
@@ -430,16 +464,18 @@ def matrix(args):
         for precision in args.precisions:
             fast = precision == "fast"
             for route in ("host", "peer-read", "peer-write"):
-                yield Case(args.image, "v3", "balanced", fast, args.full_chunk, args.common_context, route)
-            yield Case(args.image, "v3", "balanced", fast, args.full_chunk, args.common_context,
+                yield Case(args.image, "v4", "balanced", fast, args.full_chunk, args.common_context, route)
+            yield Case(args.image, "v4", "balanced", fast, args.full_chunk, args.common_context,
                        placement="compact")
-            yield Case(args.image, "v3", "balanced", fast, args.full_chunk, args.common_context,
+            yield Case(args.image, "v4", "balanced", fast, args.full_chunk, args.common_context,
                        mixer_stream="separate")
-            yield Case(args.image, "v3", "balanced", fast, args.full_chunk, args.common_context,
+            yield Case(args.image, "v4", "balanced", fast, args.full_chunk, args.common_context,
                        moe_input="read")
-            yield Case(args.image, "v3", "balanced", fast, args.full_chunk, args.common_context,
+            yield Case(args.image, "v4", "balanced", fast, args.full_chunk, args.common_context,
                        holder_cache="off")
-            yield Case(args.image, "v3", "balanced", fast, args.full_chunk, args.common_context,
+            yield Case(args.image, "v4", "balanced", fast, args.full_chunk, args.common_context,
+                       moe_result="direct-gather")
+            yield Case(args.image, "v4", "balanced", fast, args.full_chunk, args.common_context,
                        placement="compact", mixer_stream="separate", moe_input="read")
 
 
@@ -486,6 +522,26 @@ def write_summary(directory, cases):
                 })
 
 
+def match_key(row):
+    # Startup span is an upper bound; diagnostic span_split logs show actual fragmentation.
+    return (row["fast"], row["context"], row["effective_chunk"], row["effective_span"], row["scenario"],
+            row["repeat"], row["slot"], row["prompt_digest"], row["output_tokens"])
+
+
+def baseline_coverage(results):
+    current = {match_key(r) for c in results if c["status"] == "pass" and
+               c.get("config", {}).get("label") != "original" for r in c.get("rows", [])}
+    coverage = []
+    for case in results:
+        if case.get("config", {}).get("label") != "original":
+            continue
+        rows = case.get("rows", []) if case["status"] == "pass" else []
+        matched = sum(match_key(r) in current for r in rows)
+        coverage.append({"case": case["key"], "rows": len(rows), "matched": matched,
+                         "status": "matched" if matched == len(rows) and matched else "inconclusive"})
+    return coverage
+
+
 def compare_outputs(results):
     # Group only matched precision/chunk/span/prompt/batch geometry. Do not equate exact and lossy
     # fast-prefill, or assume different span shapes must produce bit-identical numerical results.
@@ -494,8 +550,7 @@ def compare_outputs(results):
         if case["status"] != "pass":
             continue
         for row in case.get("rows", []):
-            key = (row["fast"], row["context"], row["effective_chunk"], row["effective_span"], row["scenario"],
-                   row["repeat"], row["slot"], row["prompt_digest"], row["output_tokens"])
+            key = match_key(row)
             old = reference.setdefault(key, (case["key"], row["output_digest"]))
             if old[1] != row["output_digest"]:
                 mismatches.append({"reference": old[0], "case": case["key"],
@@ -508,7 +563,7 @@ def native_checks(args, directory):
     base = {"NINFER_MISTRAL5_ARTIFACT": "/models/" + args.model.name,
             "NINFER_MISTRAL5_DEVICES": args.devices}
     tests = [
-        ("host-and-transport", r"ninfer_(cli_options|serve_options|multi_gpu|mistral5_attention_placement)_test", {}),
+        ("host-and-transport", r"ninfer_(cli_options|serve_options|multi_gpu|mistral5_attention_placement|mistral5_kernels)_test", {}),
         ("distributed-exact", NATIVE_TEST, {"NINFER_MISTRAL5_TEST_BALANCED": "1",
                                             "NINFER_MISTRAL5_TEST_EXPERT_P2P": "1",
                                             "NINFER_MISTRAL5_TEST_FORCE_PEER": "1"}),
@@ -523,6 +578,17 @@ def native_checks(args, directory):
                                       "NINFER_MISTRAL5_TEST_TRANSPORT": "peer-read"}),
         ("distributed-mtp", NATIVE_TEST, {"NINFER_MISTRAL5_TEST_BALANCED": "1",
                                          "NINFER_MISTRAL5_TEST_MTP": "1"}),
+        ("distributed-fast-mtp", NATIVE_TEST, {"NINFER_MISTRAL5_TEST_BALANCED": "1",
+                                             "NINFER_MISTRAL5_TEST_MTP": "1",
+                                             "NINFER_MISTRAL5_TEST_FAST_PREFILL": "1"}),
+        ("low-routes", SLOTS_TEST, {"NINFER_MISTRAL5_TEST_BALANCED": "1",
+                                    "NINFER_MISTRAL5_TEST_EXPERTS_PER_TOKEN": "1"}),
+        ("direct-gather", SLOTS_TEST, {"NINFER_MISTRAL5_TEST_BALANCED": "1",
+                                      "NINFER_MISTRAL5_MOE_RESULT": "direct-gather",
+                                      "NINFER_MISTRAL5_TEST_WIDE": "1"}),
+        ("direct-gather-engine", NATIVE_TEST, {"NINFER_MISTRAL5_TEST_BALANCED": "1",
+                                               "NINFER_MISTRAL5_MOE_RESULT": "direct-gather",
+                                               "NINFER_MISTRAL5_TEST_EXPERT_P2P": "1"}),
         ("rollback", SLOTS_TEST, {"NINFER_MISTRAL5_TEST_BALANCED": "1",
                                  "NINFER_MISTRAL5_TEST_MTP": "1"}),
         ("wide-vmm", SLOTS_TEST, {"NINFER_MISTRAL5_TEST_BALANCED": "1",
@@ -538,7 +604,14 @@ def native_checks(args, directory):
     if not args.quick:
         for precision in args.precisions:
             env = {"NINFER_MISTRAL5_TEST_BALANCED": "1",
-                   "NINFER_MISTRAL5_LONG_CONTEXT": "1"}
+                   "NINFER_MISTRAL5_LONG_CONTEXT": "1",
+                   "NINFER_MISTRAL5_TEST_CHUNK": str(args.full_chunk),
+                   "NINFER_MISTRAL5_TEST_TRANSPORT": args.full_transport,
+                   "NINFER_MISTRAL5_MIXER_PLACEMENT": args.full_placement,
+                   "NINFER_MISTRAL5_MIXER_STREAM": args.full_mixer_stream,
+                   "NINFER_MISTRAL5_MOE_INPUT": args.full_moe_input,
+                   "NINFER_MISTRAL5_MOE_RESULT": args.full_moe_result,
+                   "NINFER_MISTRAL5_HOLDER_WORD_CACHE": args.full_holder_cache}
             if precision == "fast":
                 env["NINFER_MISTRAL5_TEST_FAST_PREFILL"] = "1"
             tests.append(("two-live-full-slots-" + precision, SLOTS_TEST, env))
@@ -567,12 +640,12 @@ def native_checks(args, directory):
 def parse():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="host path to .ninfer artifact")
-    parser.add_argument("--image", default="ninfer:mistral5-v3-sm86-cu129")
+    parser.add_argument("--image", default="ninfer:mistral5-v4-sm86-cu129")
     parser.add_argument("--baseline-image", help="optional original or v2 image for matched controls")
     parser.add_argument("--baseline-modes", nargs="+", choices=MODES, default=("heads",))
     parser.add_argument("--baseline-precisions", nargs="+", choices=("exact", "fast"),
                         default=("exact", "fast"))
-    parser.add_argument("--test-image", default="ninfer:mistral5-v3-qualification-sm86-cu129")
+    parser.add_argument("--test-image", default="ninfer:mistral5-v4-qualification-sm86-cu129")
     parser.add_argument("--out", type=Path, default=Path("mistral5-qualify-" + time.strftime("%Y%m%d-%H%M%S")))
     parser.add_argument("--devices", default="0,1,2,3,4")
     parser.add_argument("--memory-limit", default=MEMORY_LIMIT)
@@ -589,6 +662,7 @@ def parse():
     parser.add_argument("--full-placement", choices=("balanced", "compact"), default="balanced")
     parser.add_argument("--full-mixer-stream", choices=("default", "separate"), default="default")
     parser.add_argument("--full-moe-input", choices=("write", "read"), default="write")
+    parser.add_argument("--full-moe-result", choices=("copy", "direct-gather"), default="copy")
     parser.add_argument("--full-holder-cache", choices=("auto", "off"), default="auto")
     parser.add_argument("--full-transport", choices=("auto", "host", "peer-read", "peer-write"),
                         default="auto")
@@ -601,9 +675,13 @@ def parse():
                         help="full-capacity single-request target for 20k/65k prompts")
     parser.add_argument("--min-decode", type=float, default=60)
     parser.add_argument("--quick", action="store_true", help="omit full-context and forced transport controls")
+    parser.add_argument("--matrix-only", action="store_true", help="only run matched performance matrix")
+    parser.add_argument("--reverse-order", action="store_true", help="reverse matrix launch order")
     parser.add_argument("--no-native", action="store_true", help="HTTP only; report native qualification skipped")
     parser.add_argument("--dry-run", action="store_true", help="print plan without launching Docker")
     args = parser.parse_args()
+    require(not args.matrix_only or (args.quick and args.no_native and not args.profile),
+            "--matrix-only requires --quick --no-native and no --profile")
     args.model = args.model.resolve()
     require(args.reps > 0 and args.output > 1 and args.soak_rounds >= 0 and args.telemetry_interval > 0,
             "invalid repetition/output/telemetry settings")
@@ -621,7 +699,10 @@ def parse():
 def main():
     args = parse()
     candidates = list(matrix(args))
+    if args.reverse_order:
+        candidates.reverse()
     if args.dry_run:
+        print("Performance matrix only (qualification/native/profile calls excluded from dry-run):")
         for case in candidates:
             print(case.key, json.dumps(server_args(args, case)))
         return 0
@@ -650,12 +731,22 @@ def main():
             confirm_idle(args)
             with serve(args, case, directory) as (url, cid, chunk, span, load):
                 result.update(effective_chunk=chunk, effective_span=span, initial_load=load)
+                startup = (directory / "startup.log").read_text()
+                result["actual_compact"] = "compact mixer placement accepted" in startup
+                result["decoded_span_cache_ranks"] = len(re.findall(r"rank \d+ decoded span cache", startup))
                 with Telemetry(url, cid, directory, args.telemetry_interval) as telemetry:
                     if scenario == "matrix":
                         result["rows"] = rows_for(case, chunk, span, args, url)
                         result["vision"] = image_check(url, args.vision_image)
                     elif scenario == "profile":
                         result["profile_request"] = completion(url, prompt(20480, 17), 32)
+                        profile_log = logs(cid)
+                        dropped = re.findall(r"mistral5-profile span [^\n]*dropped=(\d+)", profile_log)
+                        require(dropped and all(int(n) == 0 for n in dropped),
+                                "no complete profiling spans, or CUDA timing samples dropped")
+                        result["profile_spans"] = len(dropped)
+                        result["profile_actual_splits"] = profile_log.count("mistral5-profile span_split")
+                        result["profile_host_steps"] = profile_log.count("mistral5-profile host_step")
                     else:
                         if scenario == "full":
                             result["rows"] = rows_for(case, chunk, span, args, url)
@@ -689,11 +780,11 @@ def main():
         run(case, "matrix")
     # Full-context capacity is qualified independently of the shorter matched benchmark.
     # With --quick the correctness checks still use a common-context server.
-    for precision in args.precisions:
+    for precision in (() if args.matrix_only else args.precisions):
         fast = precision == "fast"
         full_config = dict(transport=args.full_transport, placement=args.full_placement,
                            mixer_stream=args.full_mixer_stream, moe_input=args.full_moe_input,
-                           holder_cache=args.full_holder_cache)
+                           moe_result=args.full_moe_result, holder_cache=args.full_holder_cache)
         run(Case(args.image, "qualification", "balanced", fast, args.full_chunk,
                  args.common_context if args.quick else TOKEN_CONTEXT, **full_config),
             "short" if args.quick else "full")
@@ -702,6 +793,12 @@ def main():
                      args.common_context, profile=True, **full_config), "profile")
     mismatches = compare_outputs(results)
     (args.out / "matched-output-mismatches.json").write_text(json.dumps(mismatches, indent=2))
+    coverage = baseline_coverage(results)
+    (args.out / "baseline-coverage.json").write_text(json.dumps(coverage, indent=2))
+    baseline_inconclusive = bool(args.baseline_image) and (
+        not coverage or any(c["status"] == "inconclusive" for c in coverage))
+    if baseline_inconclusive:
+        print("INCONCLUSIVE: no fully matched baseline geometry for at least one requested case")
     targets = []
     if not args.quick:
         for qualification in (c for c in results if c["config"]["label"] == "qualification"):
@@ -729,6 +826,7 @@ def main():
     print(f"Results: {args.out}")
     print("Vision fixture:", args.vision_image)
     return int(any(case["status"] != "pass" for case in results) or bool(mismatches) or
+               baseline_inconclusive or
                any(result.get("pass") is False for result in native) or
                any(not target["pass"] for target in targets))
 

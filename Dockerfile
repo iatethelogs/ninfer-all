@@ -50,10 +50,11 @@ RUN NINFER_CUDA_ARCH="$ARCHS" NINFER_BUILD_DIR=/qualification-build NINFER_TESTS
       NINFER_JOBS="$JOBS" scripts/build-native.sh configure \
     && NINFER_BUILD_DIR=/qualification-build NINFER_JOBS="$JOBS" scripts/build-native.sh target \
          ninfer_cli_options_test ninfer_serve_options_test ninfer_multi_gpu_test \
-         ninfer_mistral5_attention_placement_test ninfer_mistral5_distributed_attention_real_test \
+         ninfer_mistral5_attention_placement_test ninfer_mistral5_kernels_test \
+         ninfer_mistral5_distributed_attention_real_test \
          ninfer_mistral5_distributed_attention_slots_real_test
 WORKDIR /src
-CMD ["ctest", "--test-dir", "/qualification-build", "--output-on-failure", "-R", "^ninfer_(cli_options|serve_options|multi_gpu|mistral5_attention_placement|mistral5_distributed_attention(_slots)?_real)_test$"]
+CMD ["ctest", "--test-dir", "/qualification-build", "--output-on-failure", "-R", "^ninfer_(cli_options|serve_options|multi_gpu|mistral5_attention_placement|mistral5_kernels|mistral5_distributed_attention(_slots)?_real)_test$"]
 
 # --- build -----------------------------------------------------------------------------------------
 FROM toolchain AS build

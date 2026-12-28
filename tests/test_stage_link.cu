@@ -173,14 +173,16 @@ constexpr std::size_t kSlotBytes = (3U << 20) + 4096;
 // eagerly again.
 int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged,
                           bool graph_waits = false, bool prefer_peer = false,
-                          bool prefer_read = false, bool prefer_input_read = false) {
+                          bool prefer_read = false, bool prefer_input_read = false,
+                          bool expose_parts = false) {
     int failures = 0;
     constexpr std::size_t large = ninfer::kLinkMinimumPipelinedBytes + 13;
     constexpr std::size_t sizes[] = {large, 4096, 4096, large, large};
     ninfer::ExpertParallelExchange exchange(ctx, large, large, force_staged, graph_waits,
-                                             prefer_peer, prefer_read, prefer_input_read);
+                                             prefer_peer, prefer_read, prefer_input_read,
+                                             expose_parts ? 4096U : 0U);
     using ninfer::LinkTransport;
-    std::size_t direct_copies = 0, staged_inputs = 0, staged_outputs = 0;
+    std::size_t direct_copies = 0, staged_inputs = 0, staged_outputs = 0, exposed = 0;
     std::vector<LinkTransport> down_routes, up_routes;
     for (std::size_t r = 1; r < ctx.size(); ++r) {
         const auto expected = [&](std::size_t from, std::size_t to) {
@@ -192,16 +194,24 @@ int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged,
         failures += expect(down == expected(0, r) && up == expected(r, 0),
                             "expert link selects verified transport in both directions");
         direct_copies += ninfer::direct_link(down) + ninfer::direct_link(up);
+        exposed += expose_parts && exchange.can_expose_part(r);
         staged_inputs += down == LinkTransport::StagedHost;
         staged_outputs += up == LinkTransport::StagedHost;
         down_routes.push_back(down);
         up_routes.push_back(up);
     }
+    failures += expect(exchange.device_bytes(0) == (ctx.size() - 1 - exposed) * large + exposed * 4096,
+                       "only verified peer views shrink the root receipt");
     const auto expected_pinned = 2 * large * (std::size_t(staged_inputs != 0) + staged_outputs);
     failures += expect(exchange.pinned_staging_bytes() == expected_pinned &&
                        ninfer::expert_staging_bytes(down_routes, up_routes, large, large) == expected_pinned,
                        "only host fallback peers allocate pinned slots");
     const auto root = ctx.rank(0).stream;
+    bool bad_reply = false, bad_receive = false;
+    try { exchange.reply(0, large, 0, root); } catch (const std::invalid_argument&) { bad_reply = true; }
+    try { (void)exchange.receive(1, large, 2, root); }
+    catch (const std::invalid_argument&) { bad_receive = true; }
+    failures += expect(bad_reply && bad_receive, "invalid expert exchange rank/slot is rejected");
     DeviceBytes shared_source(large); // the real Mistral pack is reused every layer
     std::vector<std::unique_ptr<DeviceBytes>> inputs, outputs;
     for (const std::size_t bytes : sizes) {
@@ -227,10 +237,15 @@ int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged,
                 const auto* received = exchange.receive(rank, bytes, slot, stream);
                 CUDA_CHECK(cudaMemcpyAsync(exchange.part(rank), received, bytes,
                                            cudaMemcpyDeviceToDevice, stream));
-                exchange.reply(rank, bytes, slot, stream);
+                exchange.reply(rank, bytes, slot, stream,
+                               expose_parts && bytes > 4096 && exchange.can_expose_part(rank));
             }
             const auto replies = exchange.collect(root);
             for (std::size_t peer = 0; peer < replies.size(); ++peer) {
+                const bool view = expose_parts && bytes > 4096 && exchange.can_expose_part(peer + 1);
+                failures += expect(replies[peer] == (view ? exchange.part(peer + 1) :
+                                                         exchange.received(peer + 1)),
+                                   "collect returns exact current peer view or local receipt");
                 CUDA_CHECK(cudaMemcpyAsync(
                     static_cast<std::byte*>(outputs[call]->get()) + peer * bytes,
                     replies[peer], bytes, cudaMemcpyDeviceToDevice, root));
@@ -267,8 +282,9 @@ int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged,
         std::size_t payload = 0;
         for (const auto size : sizes) { payload += size; }
         failures += expect(summary.dropped == 0, "expert exchange profile reads all events");
-        failures += expect(direct == direct_copies * payload,
-                           "expert profile counts one physical copy for each direct hop");
+        const auto views_payload = sizes[0] + sizes[3] + sizes[4];
+        failures += expect(direct == direct_copies * payload - exposed * views_payload,
+                           "expert profile omits copies for borrowed peer part views");
         failures += expect(d2h == (std::size_t(staged_inputs != 0) + staged_outputs) * payload,
                            "expert profile counts a shared host download only once");
         failures += expect(h2d == (staged_inputs + staged_outputs) * payload,
@@ -628,6 +644,8 @@ int run() {
             failures += check_expert_exchange(cards, false, true, true, true);
             failures += check_expert_exchange(cards, false, false, true, false, true);
             failures += check_expert_exchange(cards, false, true, true, false, true);
+            failures += check_expert_exchange(cards, false, false, true, false, true, true);
+            failures += check_expert_exchange(cards, false, true, true, false, true, true);
             failures += check_expert_exchange(cards, true, true, true);
         }
         CUDA_CHECK(cudaSetDevice(ctx.rank(0).device)); // the last context left another card current
