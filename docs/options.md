@@ -138,9 +138,11 @@ With `--tensor-parallel`, the relative size of each device's share, one positive
 
 #### `--tensor-attention`
 
-`--tensor-attention heads|positions` · **Default** `heads`
+`--tensor-attention heads|positions|layers|balanced` · **Default** `heads`
 
 With `--tensor-parallel` on a Qwen3.5-core model, how attention divides: `heads` gives each device a range of KV heads with their query heads and cache planes, the devices past the KV heads holding none; `positions` gives every device every head of the cache pages `p % devices == device`, and the devices merge their partial outputs ([attention by positions](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#attention-by-positions)).
+
+For Mistral 5 Nano and Flash, `layers` places complete target sparse-attention sublayers and their FP8 caches on peer GPUs while retaining expert parallelism. It requires distinct physical GPUs, host or disk experts, `--kv-dtype fp8`, no shared `--kv-page-budget`, and no lossy `--fast-prefill`. It plans every requested sequence at full context rather than sharing a smaller aggregate budget. `balanced` additionally distributes whole GDP mixers and their recurrent state across ranks; it is layer parallelism combined with expert parallelism, not complete tensor parallelism. See [distributed attention](mistral5.md#distributed-attention).
 
 #### `--expert-placement`
 
@@ -153,6 +155,12 @@ With `--tensor-parallel` over Gemma 4, Flint, Hy4-Flash, Inkling 2 or Mistral 5 
 `--tensor-parallel-transport auto|host|peer-read|peer-write` · **Default** `auto`
 
 With `--tensor-parallel` on a Qwen3.5-core model, Qwen3.8-Flash-Next or Muse Glimmer, how the devices exchange their partial sums: through pinned host memory (`host`, any cards), by reading or by writing each other's memory (`peer-read`, `peer-write`, which need peer access between every pair of devices), or `auto`: each exchange size takes whichever route was fastest when the engine timed them on these devices at startup, which the startup log lists ([choosing a route](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism)).
+
+For Mistral 5 with `--tensor-attention layers|balanced`, this controls both holder activations
+and the MoE activation/product exchange. `auto` uses verified direct peer access for every
+reachable root/peer direction, staging only unavailable pairs; no startup timing selection is
+claimed for this family. `host` forces the original pinned-host path, while `peer-read` and
+`peer-write` require verified access in both directions between the root and every peer.
 
 #### `--tensor-parallel-prompt-partials`
 

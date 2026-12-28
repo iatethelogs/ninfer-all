@@ -47,7 +47,8 @@ void destroy_ev(cudaEvent_t& ev) noexcept {
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
                                                std::size_t input_bytes, std::size_t part_bytes,
-                                               bool force_staged, bool graph_waits)
+                                               bool force_staged, bool graph_waits,
+                                               bool prefer_peer, bool prefer_peer_read)
     : root_device_(context.size() > 0 ? context.rank(0).device : 0), input_bytes_(input_bytes),
       part_bytes_(part_bytes), graph_waits_(graph_waits) {
     if (context.size() < 2) {
@@ -57,24 +58,30 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         throw std::invalid_argument(
             "an expert-parallel exchange carries a positive input and part");
     }
-    std::vector<int> devices(context.size());
-    for (std::size_t r = 0; r < devices.size(); ++r) { devices[r] = context.rank(r).device; }
-    shared_ = force_staged ? devices.size() > 2 : share_expert_input(devices);
-    // Rank 0 writes every input and reads every part, so the staging buffers sit beside it.
+    std::vector<LinkTransport> down_routes;
+    down_routes.reserve(context.size() - 1);
+    for (std::size_t r = 1; r < context.size(); ++r) {
+        down_routes.push_back(ordered_link_transport(context.same_physical_device(0, r),
+            force_staged, prefer_peer, context.peer_access(0, r), context.peer_access(r, 0),
+            prefer_peer_read));
+    }
+    shared_ = share_staged_expert_input(down_routes);
+    // Rank 0 writes every input and reads every part, so the remaining staging buffers sit beside it.
     const GpuSocketScope beside_root(root_device_);
     peers_.resize(context.size());
     for (std::size_t r = 1; r < context.size(); ++r) {
         Peer& peer  = peers_[r];
-        peer.device = devices[r];
-        if (!shared_ || (devices[r] == root_device_ && !force_staged)) {
-            peer.down = std::make_unique<StageLink>(context, 0, r,
-                                                    StageLinkOptions{.slot_bytes   = input_bytes,
-                                                                     .slots        = 2,
-                                                                     .force_staged = force_staged});
+        peer.device = context.rank(r).device;
+        if (!shared_ || down_routes[r - 1] != LinkTransport::StagedHost) {
+            peer.down = std::make_unique<StageLink>(
+                context, 0, r, StageLinkOptions{.slot_bytes = input_bytes, .slots = 2,
+                    .force_staged = force_staged, .prefer_peer = prefer_peer,
+                    .prefer_peer_read = prefer_peer_read});
         }
         peer.up = std::make_unique<StageLink>(
-            context, r, 0,
-            StageLinkOptions{.slot_bytes = part_bytes, .slots = 2, .force_staged = force_staged});
+            context, r, 0, StageLinkOptions{.slot_bytes = part_bytes, .slots = 2,
+                .force_staged = force_staged, .prefer_peer = prefer_peer,
+                .prefer_peer_read = prefer_peer_read});
         {
             RankBinding bind(context, r);
             peer.input = DeviceBuffer(input_bytes);
@@ -150,8 +157,16 @@ std::size_t ExpertParallelExchange::send(const void* source, std::size_t bytes,
     }
     const std::size_t slot = next_slot_;
     next_slot_             = (next_slot_ + 1) % 2;
+    input_sources_[slot] = source;
+    sent_bytes_[slot] = bytes;
     for (std::size_t r = 1; r < peers_.size(); ++r) {
-        if (peers_[r].down) { peers_[r].down->send(source, bytes, slot, stream); }
+        auto& peer = peers_[r];
+        if (!peer.down) { continue; }
+        if (direct_link(peer.down->transport())) {
+            peer.down->direct_send(source, peer.input.p, bytes, slot, stream);
+        } else {
+            peer.down->send(source, bytes, slot, stream);
+        }
     }
     if (!shared_) { return slot; }
     DownSlot& target = down_slots_[slot];
@@ -187,7 +202,14 @@ void* ExpertParallelExchange::receive(std::size_t rank, std::size_t bytes, std::
     }
     Peer& peer = peers_.at(rank);
     if (peer.down) {
-        peer.down->recv(peer.input.p, bytes, slot, stream);
+        if (direct_link(peer.down->transport())) {
+            if (slot >= input_sources_.size() || bytes != sent_bytes_[slot]) {
+                throw std::invalid_argument("direct expert input does not match its send");
+            }
+            peer.down->direct_recv(input_sources_[slot], peer.input.p, bytes, slot, stream);
+        } else {
+            peer.down->recv(peer.input.p, bytes, slot, stream);
+        }
         return peer.input.p;
     }
     const DownSlot& source        = down_slots_.at(slot);
@@ -218,7 +240,12 @@ void ExpertParallelExchange::reply(std::size_t rank, std::size_t bytes, std::siz
         throw std::invalid_argument("expert-parallel part exceeds its slot");
     }
     Peer& peer = peers_.at(rank);
-    peer.up->send(peer.part.p, bytes, slot, stream);
+    const bool direct = direct_link(peer.up->transport());
+    if (direct) {
+        peer.up->direct_send(peer.part.p, peer.received.p, bytes, slot, stream);
+    } else {
+        peer.up->send(peer.part.p, bytes, slot, stream);
+    }
     if (graph_waits_) {
         DeviceBinding bind(peer.device);
         peer.reply_waits = stream_capture_id(stream) != 0;
@@ -226,6 +253,8 @@ void ExpertParallelExchange::reply(std::size_t rank, std::size_t bytes, std::siz
     if (peer.reply_waits) {
         peer.reply_bytes = bytes;
         peer.reply_slot  = slot;
+    } else if (direct) {
+        peer.up->direct_recv(peer.part.p, peer.received.p, bytes, slot, receipt_);
     } else {
         peer.up->recv(peer.received.p, bytes, slot, receipt_);
     }
@@ -237,7 +266,12 @@ std::vector<void*> ExpertParallelExchange::collect(cudaStream_t stream) {
     if (peers_[1].reply_waits) {
         for (std::size_t r = 1; r < peers_.size(); ++r) {
             const Peer& peer = peers_[r];
-            peer.up->recv(peer.received.p, peer.reply_bytes, peer.reply_slot, stream);
+            if (direct_link(peer.up->transport())) {
+                peer.up->direct_recv(peer.part.p, peer.received.p, peer.reply_bytes,
+                                     peer.reply_slot, stream);
+            } else {
+                peer.up->recv(peer.received.p, peer.reply_bytes, peer.reply_slot, stream);
+            }
         }
     } else {
         CUDA_CHECK(cudaEventRecord(parts_ready_, receipt_));
@@ -252,6 +286,31 @@ std::vector<void*> ExpertParallelExchange::collect(cudaStream_t stream) {
 std::size_t ExpertParallelExchange::device_bytes(std::size_t rank) const {
     if (rank == 0) { return (peers_.size() - 1) * part_bytes_; }
     return input_bytes_ + part_bytes_;
+}
+
+LinkTransport ExpertParallelExchange::input_transport(std::size_t rank) const {
+    const auto& peer = peers_.at(rank);
+    if (!rank) { throw std::out_of_range("root has no expert exchange input link"); }
+    return peer.down ? peer.down->transport() : LinkTransport::StagedHost;
+}
+
+LinkTransport ExpertParallelExchange::output_transport(std::size_t rank) const {
+    if (!rank) { throw std::out_of_range("root has no expert exchange output link"); }
+    return peers_.at(rank).up->transport();
+}
+
+std::size_t ExpertParallelExchange::pinned_staging_bytes() const {
+    std::size_t bytes = shared_ ? 2 * input_bytes_ : 0;
+    for (std::size_t r = 1; r < peers_.size(); ++r) {
+        const auto& p = peers_[r];
+        if (p.down && p.down->transport() == LinkTransport::StagedHost) {
+            bytes += p.down->slots() * p.down->slot_bytes();
+        }
+        if (p.up->transport() == LinkTransport::StagedHost) {
+            bytes += p.up->slots() * p.up->slot_bytes();
+        }
+    }
+    return bytes;
 }
 
 } // namespace ninfer

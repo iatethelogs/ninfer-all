@@ -106,15 +106,27 @@ struct Model {
 // those without a rank here.
 struct MatrixRanks {
     std::vector<int> mlp;
+    std::vector<int> attention; // target DSA sublayers, by pattern position
+    std::vector<int> gdp;       // target recurrent GDP mixers, by pattern position
     int head = 0;
 
     [[nodiscard]] int mlp_rank(std::size_t layer) const {
         return layer < mlp.size() ? mlp[layer] : 0;
     }
 
+    [[nodiscard]] int attention_rank(std::size_t layer) const {
+        return layer < attention.size() ? attention[layer] : 0;
+    }
+
+    [[nodiscard]] int gdp_rank(std::size_t layer) const {
+        return layer < gdp.size() ? gdp[layer] : 0;
+    }
+
     // Whether another device holds any of them.
     [[nodiscard]] bool moved() const {
-        return head != 0 || std::ranges::any_of(mlp, [](int rank) { return rank != 0; });
+        return head != 0 || std::ranges::any_of(mlp, [](int rank) { return rank != 0; }) ||
+               std::ranges::any_of(attention, [](int rank) { return rank != 0; }) ||
+               std::ranges::any_of(gdp, [](int rank) { return rank != 0; });
     }
 };
 
@@ -125,10 +137,10 @@ struct MatrixRanks {
 // take the output matrix, the dense MLPs and the shared experts, in this order, until prompts also
 // have room for spans of eight calls and a second block's experts: the more bytes a matrix has for
 // each trip of its input, the sooner it goes. Each goes to the device with the most room.
-[[nodiscard]] MatrixRanks place_matrices(const artifact::Reader& reader,
-                                         const std::function<bool(std::string_view)>& loaded,
-                                         std::span<const std::uint64_t> free_bytes,
-                                         std::uint64_t state_bytes, double share);
+[[nodiscard]] MatrixRanks
+place_matrices(const artifact::Reader& reader, const std::function<bool(std::string_view)>& loaded,
+               std::span<const std::uint64_t> free_bytes, std::uint64_t state_bytes, double share,
+               std::uint64_t attention_bytes = 0, std::uint64_t gdp_state_bytes = 0);
 
 bool is_mistral5(const artifact::Reader& reader);
 std::unique_ptr<Model>

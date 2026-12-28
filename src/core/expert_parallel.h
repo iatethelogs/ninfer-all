@@ -19,10 +19,9 @@ namespace ninfer {
 [[nodiscard]] std::vector<double> rank_delivery_shares(const DeviceContext& device,
                                                        std::span<const double> room, double bytes);
 
-// Whether one download of rank 0's input serves the ranks on other cards, `devices` by rank. A
-// StageLink stages through the host between two cards, with or without peer access, and copies
-// inside the card between two ranks of one, so from two ranks on other cards their links would
-// download the same bytes more than once.
+// Legacy staged exchange: whether one download of rank 0's input serves two or more ranks on
+// other cards. With direct transfer enabled, share_staged_expert_input uses the actual routes
+// instead, so direct links do not participate in the host download.
 [[nodiscard]] inline bool share_expert_input(std::span<const int> devices) {
     return std::ranges::count_if(devices, [&](int device) { return device != devices[0]; }) > 1;
 }
@@ -34,7 +33,7 @@ namespace ninfer {
 // its own part.
 //
 // A call is `send` (rank 0's stream), then per peer `receive`, the peer's work into `part`, and
-// `reply` (the peer's stream), then `collect` (rank 0's stream). Two or more ranks on other cards
+// `reply` (the peer's stream), then `collect` (rank 0's stream). Two or more staged ranks
 // read one download of the input, which uses the same per-piece fences as StageLink with a separate
 // drain per receiver; any other rank has a link of its own. Replies reach rank 0 on a stream of the
 // exchange's own, beside whatever rank 0's stream runs between `send` and `collect`, which makes it
@@ -42,7 +41,11 @@ namespace ninfer {
 // rank 0's stream and so every reply to it. During capture the peers' streams and the exchange's
 // join rank 0's capture and rejoin it at `collect`. Calls alternate between two slots; a call
 // reuses a slot only after rank 0 has collected the call before it, which is after every peer
-// drained that call's input.
+// drained that call's input. With the opt-in direct transport, a peer write sends into the
+// existing peer input or root received allocation, and a peer read pulls from the existing
+// root input or peer part. The caller must keep these ordinary CUDA allocations alive and not
+// modify them before collect: the next send is ordered after the previous collect and its
+// root consumers. No intermediate host or device slots are used for direct links.
 //
 // A call captured into a graph that also waits on the device for a host service (`graph_waits`)
 // differs: rank 0's stream receives the replies itself, at `collect`. The driver spreads a graph's
@@ -57,10 +60,12 @@ public:
     // every rank for one on another card, so that a test runs the shared download on one card.
     // `graph_waits`: whether a graph that holds the calls also waits on the device for a host
     // service while other branches of the pass stay open (Mistral 5 Nano's divided host and disk
-    // experts beside its weight read-ahead).
+    // experts beside its weight read-ahead). `prefer_peer` opts into verified P2P, and
+    // `prefer_peer_read` prefers receiver-issued copies when both directions are available.
     ExpertParallelExchange(const DeviceContext& context, std::size_t input_bytes,
                            std::size_t part_bytes, bool force_staged = false,
-                           bool graph_waits = false);
+                           bool graph_waits = false, bool prefer_peer = false,
+                           bool prefer_peer_read = false);
     ~ExpertParallelExchange();
 
     ExpertParallelExchange(const ExpertParallelExchange&)            = delete;
@@ -90,6 +95,9 @@ public:
 
     // Device bytes the exchange holds on `rank`.
     [[nodiscard]] std::size_t device_bytes(std::size_t rank) const;
+    [[nodiscard]] LinkTransport input_transport(std::size_t rank) const;
+    [[nodiscard]] LinkTransport output_transport(std::size_t rank) const;
+    [[nodiscard]] std::size_t pinned_staging_bytes() const;
 
 private:
     struct DownSlot {
@@ -117,6 +125,10 @@ private:
     bool graph_waits_ = false;
     bool shared_ = false; // two or more ranks read down_slots_
     std::array<DownSlot, 2> down_slots_{};
+    // A receiver-issued direct read must use the exact source of its send, not a transient
+    // activation pointer from a later call. Graph replay has already captured these addresses.
+    std::array<const void*, 2> input_sources_{};
+    std::array<std::size_t, 2> sent_bytes_{};
     std::vector<Peer> peers_; // by rank; rank 0's is empty
     std::size_t next_slot_ = 0;
     // Rank 0's receipt of the replies: its stream and the fence past a call's copies.

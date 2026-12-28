@@ -1,0 +1,204 @@
+#include "models/mistral5/attention_placement.h"
+#include "core/link_transport.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <iostream>
+#include <numeric>
+#include <vector>
+
+int main() {
+    using namespace ninfer::models::mistral5;
+    constexpr std::uint64_t GiB     = 1ULL << 30;
+    constexpr std::uint64_t context = 524288, slots = 2, fp8 = 656, bf16 = 1280;
+    const std::uint64_t payload = context * slots * fp8 + (64ULL << 20);
+    std::array<std::uint64_t, 5> room{10 * GiB, 10 * GiB, 10 * GiB, 10 * GiB, 10 * GiB};
+    std::array<std::uint64_t, 8> payloads;
+    payloads.fill(payload);
+    const auto plan = distribute_attention(payloads, room, 8 * payload, 4 * GiB, 768ULL << 20);
+    if (plan.moved != 8 * payload || room[0] != 10 * GiB ||
+        std::ranges::count(plan.ranks, 0) != 0) {
+        return 1;
+    }
+    for (int r = 1; r < 5; ++r) {
+        if (std::ranges::count(plan.ranks, r) != 2 || room[r] < 4 * GiB) { return 2; }
+    }
+
+    // MTP's BF16 plane stays on the root. The eight target FP8 planes keep every byte.
+    std::vector<std::size_t> ranks(plan.ranks.begin(), plan.ranks.end());
+    ranks.push_back(0);
+    std::vector<std::size_t> rows(8, fp8);
+    rows.push_back(bf16);
+    const auto layout = attention_cache_layout(ranks, rows, room.size());
+    if (layout.rank_row_bytes[0] != bf16 ||
+        std::accumulate(layout.rank_row_bytes.begin(), layout.rank_row_bytes.end(), 0ULL) !=
+            8 * fp8 + bf16) {
+        return 3;
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto first = layout.offsets[i] * context;
+        const auto last  = first + rows[i] * context;
+        if (last > layout.rank_row_bytes[ranks[i]] * context) { return 4; }
+        for (std::size_t j = i + 1; j < rows.size(); ++j) {
+            if (ranks[i] != ranks[j]) { continue; }
+            const auto next = layout.offsets[j] * context;
+            if (last > next) { return 5; }
+        }
+    }
+
+    // Insufficient peers cannot pretend to hold a layer; explicit mode moves at least one
+    // when feasible even if rank zero could have fit everything.
+    std::array<std::uint64_t, 2> too_small{10 * GiB, 4 * GiB};
+    if (distribute_attention(payloads, too_small, payload, 4 * GiB, GiB).moved) { return 6; }
+    std::array<std::uint64_t, 2> enough{10 * GiB, 10 * GiB};
+    const auto opt_in = distribute_attention(payloads, enough, 0, 4 * GiB, GiB);
+    if (opt_in.moved != payload || opt_in.ranks.front() != 1) { return 7; }
+    // Balanced mode: 32 GDP layers as in Nano. Each local GDP state contains its own
+    // recurrent matrix and three-token convolution history, and every trail row has its
+    // local stride rather than a global stride. Reuse the peer room after the FP8 placement.
+    constexpr std::size_t state_stride =
+        24 * 128 * 64 * 4 + 3 * (24 * 128 + 3 * 24 * (128 + 64)) * 2;
+    constexpr std::uint64_t state_copies = 20;
+    std::array<std::uint64_t, 32> gdps;
+    gdps.fill((64ULL << 20) + state_copies * state_stride);
+    const auto balanced =
+        distribute_attention(gdps, room, balanced_target(gdps, room.size(), 0), 4 * GiB, GiB);
+    if (std::ranges::count(balanced.ranks, 0) > 7 ||
+        balanced.moved < balanced_target(gdps, room.size(), 0)) {
+        return 8;
+    }
+    for (int r = 1; r < 5; ++r) {
+        if (std::ranges::count(balanced.ranks, r) == 0 || room[r] < 4 * GiB) { return 9; }
+    }
+    std::vector<std::size_t> state_ranks(balanced.ranks.begin(), balanced.ranks.end());
+    const auto state =
+        attention_cache_layout(state_ranks, std::vector<std::size_t>(32, state_stride), 5);
+    // MTP's previous hidden row is appended to the root, never interleaved into the peer state.
+    constexpr std::size_t mtp = 3072 * 2;
+    auto strides              = state.rank_row_bytes;
+    const auto mtp_offset     = strides[0];
+    strides[0] += mtp;
+    const auto logical = std::accumulate(strides.begin(), strides.end(), 0ULL);
+    if (logical != 32 * state_stride + mtp || mtp_offset % state_stride) { return 10; }
+    // Model three verification rows and use distinct sentinels per layer/row. Recover the
+    // canonical image from local row offsets and assert disjointness and rollback identity.
+    constexpr std::size_t marker_stride = 3;
+    auto layout_small =
+        attention_cache_layout(state_ranks, std::vector<std::size_t>(32, marker_stride), 5);
+    std::vector<std::vector<std::uint32_t>> local(5);
+    for (std::size_t r = 0; r < local.size(); ++r) {
+        local[r].resize(3 * layout_small.rank_row_bytes[r]);
+    }
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t layer = 0; layer < state_ranks.size(); ++layer) {
+            const auto r      = state_ranks[layer];
+            const auto offset = row * layout_small.rank_row_bytes[r] + layout_small.offsets[layer];
+            if (offset + marker_stride > local[r].size()) { return 11; }
+            for (std::size_t j = 0; j < marker_stride; ++j) {
+                if (local[r][offset + j] != 0) { return 12; }
+                local[r][offset + j] = std::uint32_t(1 + row * 96 + layer * marker_stride + j);
+            }
+        }
+    }
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t layer = 0; layer < state_ranks.size(); ++layer) {
+            const auto r      = state_ranks[layer];
+            const auto offset = row * layout_small.rank_row_bytes[r] + layout_small.offsets[layer];
+            for (std::size_t j = 0; j < marker_stride; ++j) {
+                if (local[r][offset + j] != 1 + row * 96 + layer * marker_stride + j) { return 13; }
+            }
+        }
+    }
+    // Largest-first avoids stranding a large layer when smaller layers use the only rank
+    // that can fit it. The root's logical budget is unchanged by peer reservations.
+    std::array<std::uint64_t, 3> tight{10 * GiB, 8 * GiB, 6 * GiB};
+    const std::array<std::uint64_t, 3> uneven{2 * GiB, 3 * GiB, GiB};
+    if (distribute_attention(uneven, tight, 6 * GiB, 4 * GiB, 0).moved != 6 * GiB) {
+        return 14;
+    }
+    std::array<std::uint64_t, 2> reuse{10 * GiB, 7 * GiB}, reserved{};
+    const std::array<std::uint64_t, 1> dsa{GiB}, gdp{3 * GiB / 4};
+    if (!distribute_attention(dsa, reuse, GiB, 4 * GiB, 3 * GiB / 4, reserved).moved ||
+        !distribute_attention(gdp, reuse, GiB, 4 * GiB, GiB, reserved).moved ||
+        reserved[1] != GiB || reuse[1] != 4 * GiB + GiB / 4) {
+        return 15;
+    }
+
+    // Test unaligned/adjacent cache planes and transactional growth against a naive bitmap.
+    // Includes ranges spanning a committed granule plus new granules, which must not be
+    // released when a later rank fails. 2,000 deterministic cases with overlapping intervals.
+    std::uint32_t random = 17;
+    const auto next = [&] { random = random * 1664525u + 1013904223u; return random >> 16; };
+    for (unsigned trial = 0; trial < 2000; ++trial) {
+        constexpr std::size_t granule = 16, granules = 64;
+        std::vector<CacheRange> old_rows, new_rows;
+        std::array<bool, granules> old_map{}, new_map{}, seen_old{}, seen_new{}, delta{};
+        for (unsigned layer = 0; layer < 10; ++layer) {
+            const std::size_t begin = next() % (granule * granules - 64);
+            const std::size_t end = begin + next() % 32, extended = end + next() % 32;
+            old_rows.push_back({begin, end});
+            new_rows.push_back({begin, extended});
+            for (std::size_t i = begin; i < end; ++i) { old_map[i / granule] = true; }
+            for (std::size_t i = begin; i < extended; ++i) { new_map[i / granule] = true; }
+        }
+        const auto old_granules = cache_granules(old_rows, granule);
+        const auto new_granules = cache_granules(new_rows, granule);
+        const auto added = cache_growth(new_granules, old_granules);
+        const auto mark = [&](const auto& ranges, auto& bitmap) {
+            for (const auto range : ranges) {
+                if (range.begin % granule || range.end % granule || range.end <= range.begin) {
+                    return false;
+                }
+                for (std::size_t i = range.begin / granule; i < range.end / granule; ++i) {
+                    if (i >= bitmap.size() || bitmap[i]) { return false; }
+                    bitmap[i] = true;
+                }
+            }
+            return true;
+        };
+        if (!mark(old_granules, seen_old) || !mark(new_granules, seen_new) ||
+            !mark(added, delta) || seen_old != old_map || seen_new != new_map) { return 16; }
+        for (std::size_t i = 0; i < granules; ++i) {
+            if (delta[i] != (new_map[i] && !old_map[i])) { return 17; }
+        }
+    }
+    // Five GPUs: exhaust every combination of directed root/peer links (4 peers, 8 bits).
+    // Host fallback is allocated only for peers with neither verified direction; an
+    // asymmetric link still uses direct read/write, and force-host remains a control.
+    using ninfer::LinkTransport;
+    for (unsigned topology = 0; topology < 256; ++topology) {
+        for (const bool host : {false, true}) {
+            for (const bool pull : {false, true}) {
+                std::array<LinkTransport, 4> inputs{}, outputs{};
+                std::size_t fallback = 0;
+                for (unsigned r = 0; r < 4; ++r) {
+                    const bool out = topology & (1U << (2 * r));
+                    const bool in  = topology & (1U << (2 * r + 1));
+                    inputs[r] = ninfer::ordered_link_transport(false, host, !host, out, in, pull);
+                    outputs[r] = ninfer::ordered_link_transport(false, host, !host, in, out, pull);
+                    if (host || (!in && !out)) {
+                        ++fallback;
+                        if (inputs[r] != LinkTransport::StagedHost ||
+                            outputs[r] != LinkTransport::StagedHost) { return 18; }
+                    } else {
+                        const auto expected = [&](bool write, bool read) {
+                            return (read && (pull || !write)) ? LinkTransport::PeerRead
+                                                              : LinkTransport::PeerWrite;
+                        };
+                        if (inputs[r] != expected(out, in) || outputs[r] != expected(in, out)) {
+                            return 19;
+                        }
+                    }
+                }
+                constexpr std::size_t input = 123, part = 567;
+                if (ninfer::share_staged_expert_input(inputs) != (fallback > 1) ||
+                    ninfer::expert_staging_bytes(inputs, outputs, input, part) !=
+                        2 * (std::size_t(fallback != 0) * input + fallback * part)) { return 20; }
+            }
+        }
+    }
+    std::cout << "PASS Mistral 5 whole attention placement and 2 x 524288 FP8 layout; balanced GDP "
+                 "state/trail layout; shared workspace, exact KV growth/rollback, 1024 MoE transport plans\n";
+    return 0;
+}

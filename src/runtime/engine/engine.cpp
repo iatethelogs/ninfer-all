@@ -323,7 +323,13 @@ EngineOptions with_family_attention(EngineOptions options) {
                                         "from --loop-cd-omega");
         }
     }
-    if ((options.tensor_attention != TensorAttention::Heads || options.invariant_attention) &&
+    const bool mistral5_distributed = options.tensor_attention == TensorAttention::Layers ||
+                                      options.tensor_attention == TensorAttention::BalancedLayers;
+    if (mistral5_distributed && !runtime::is_mistral5_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--tensor-attention layers or balanced requires a Mistral 5 artifact");
+    }
+    if ((options.tensor_attention == TensorAttention::Positions || options.invariant_attention) &&
         own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
             "--tensor-attention and --invariant-attention apply to Qwen3_5ForCausalLM and "
@@ -332,10 +338,10 @@ EngineOptions with_family_attention(EngineOptions options) {
     if (options.tensor_parallel_transport != TensorParallelTransport::Auto &&
         own_family_artifact(options.artifact_path) &&
         !runtime::is_qwen4_exp_artifact(options.artifact_path) &&
-        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        !runtime::is_muse_glimmer_artifact(options.artifact_path) && !mistral5_distributed) {
         throw std::invalid_argument(
             "--tensor-parallel-transport applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
-            "Qwen4ExpForCausalLM, Qwen4ForCausalLM and Muse Glimmer artifacts");
+            "Qwen4ExpForCausalLM, Qwen4ForCausalLM, Muse Glimmer and distributed Mistral 5 artifacts");
     }
     if (options.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32 &&
         own_family_artifact(options.artifact_path) &&

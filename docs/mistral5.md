@@ -704,6 +704,181 @@ answers (128 new tokens, one run each):
 | default (even) | 152.7 | 139.9 |
 | `1,4` | 155.6 | 150.5 |
 
+### Distributed attention
+
+The experimental branch's opt-in `--tensor-attention layers` adds whole-layer placement to host
+or disk expert parallelism. Nano has one KV head per DSA layer: a head split cannot spread
+that layer's cache and indexer. The loader places a whole target DSA's Q/K/V/output and indexer
+weights on an owning rank, along with the exact E4M3 KV and index rows of every sequence.
+The three-stream residual, recurrent GDP state, routing, sampling, and MTP's BF16 attention
+cache remain on the root. The same DSA kernels run on the owner. Normalized BF16 rows and
+position cells are sent there, and the projected BF16 rows return through the existing
+graph-capturable StageLink protocol. The ordered holder round trip uses a single direct GPU
+copy into the destination activation buffer whenever DeviceContext's BAR1 peer probe has
+confirmed access. The default holder round trip prefers a root-issued peer write going out and a
+root-issued peer read coming back, so the root's dynamically borrowed VMM activations are only
+addressed on their owner. With only reverse peer access (or an explicit peer-side transport), ordinary CUDA allocations
+bridge the owner-only VMM scratch locally on the root for wide prefill; the inter-GPU hop is still direct
+P2P, without RAM. Decode uses ordinary allocations and does not need the bridge. Without verified
+peer access, the original pinned-host fallback is used. The existing heads-mode transports are unchanged. In the distributed modes, expert parallelism
+now also sends the packed latent activations and route IDs directly into the owning GPU's
+existing input buffer, and returns its expert products directly into rank 0's existing receipt
+buffer. Each direction uses verified P2P where possible; only fallback peers share a pinned
+host download. No extra VRAM or host transport slots are allocated for P2P links. Expert
+weights that are not resident on a GPU still come from host RAM or disk as before.
+There is no KV transfer per decode step or extra quantization of cached rows.
+
+Placement uses the available VRAM of each rank and charges both full slot caches and a peer
+workspace before placing the remaining MLP/head weights. The exact planner is also checked after
+workspace allocation on each rank. Physical VMM backing grows independently on each rank
+beside its own elastic expert cache. Physical granule ranges are merged before mapping, and
+a failed later-rank growth rolls back only newly mapped granules, preserving committed prefixes
+on all ranks. Before a change of expert backing, any preceding whole-pass graph has completed
+on the root stream. Reset returns granules to their own rank; context images retain their
+existing logical layer order, with invalid size/position rejected before transfer. The option fails startup when the requested slots cannot fit instead of publishing a
+smaller shared-context budget. Explicit fixed expert caches reserve all slot KV up front.
+The mode requires distinct physical GPUs, exact FP8 target rows, and host/disk experts.
+Sealed/shared-page KV and lossy `--fast-prefill` are rejected rather than silently mixing
+arithmetic or shortening a context. The existing heads mode stays available.
+
+#### Balanced mixer placement
+
+`--tensor-attention balanced` is a separate experimental mode for the same host/disk expert
+parallel configuration. It distributes complete GDP mixers (projections, convolution, delta
+recurrence and output projection) as well as the DSA attention mixers. Each non-root owner
+holds the associated recurrent state, convolution history, checkpoint, branch copy and
+speculative verification trail locally. A rejected draft restores each rank's own trail,
+and resets, checkpoints and holds are joined to the root stream with CUDA events.
+Context images keep their canonical logical layer order, including the MTP previous hidden
+row at the end, regardless of which device owns a layer.
+
+The planner targets roughly an equal share of DSA and GDP weight/state payload for the root,
+subject to the peers' available memory. Largest payloads are placed first and the peer's
+shared DSA/GDP scratch is budgeted incrementally; verification storage is budgeted from the
+actual configured draft widths and sequence count. The planner may keep more on the root
+when peers cannot take it, or move more if the root needs room. This is a conservative byte-based layout heuristic, not a measured FLOP/latency
+balance. The actual per-rank allocation is checked at startup; the prompt-chunk retry handles
+workspace constraints. GPU0 still owns the residual connections, routing, sampling, and
+any matrices that have not been placed on peers. Expert parallelism and the direct holder P2P
+path are retained. The existing `layers` mode remains the comparison baseline.
+
+This is **whole-mixer/layer parallelism plus expert parallelism**, not head-wise tensor
+parallelism: each GDP or DSA mixer runs on one device at a time. A true GDP tensor split
+would require head-wise sharded Q/K/V, convolutions and recurrence, plus a partial output
+projection reduction; DSA's single KV head and indexer need their own partition strategy.
+Such a change is intentionally not claimed here. Neither throughput improvements nor
+GPU correctness should be assumed until the tests below pass on the target hardware.
+
+For a matched performance comparison, run the same command below twice, changing only
+`--tensor-attention balanced` to `--tensor-attention layers` for the control. The startup log additionally
+lists the number of GDP mixers and recurrent-state owners per rank. Check token equality
+and actual TTFT/decode throughput; a redistribution can also run slower because of its
+additional activation transfers, or because it reduces the VRAM available for expert caches.
+
+#### Build and run on five Ampere cards
+
+Use the [native Linux build instructions](build-linux.md) with a CUDA Toolkit compatible with
+the installed driver (12.8 or newer). Do not install a different driver, alter peer mappings,
+or replace the deployed binary. Once the branch is published, use a separate checkout and build directory:
+
+```bash
+git clone --branch mistral5-unified-p2p-v2 https://github.com/iatethelogs/ninfer-all.git ninfer-distributed
+cd ninfer-distributed
+scripts/fetch-media-sources.sh
+cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DNINFER_BUILD_APPS=ON -DBUILD_TESTING=ON \
+  -DNINFER_BUILD_BENCHMARKS=OFF
+cmake --build build-sm86 --parallel 2
+```
+
+With the five GPUs otherwise idle, use the existing converted Nano MXFP4 artifact. For a
+64 GiB host, the example caps pinned and locked expert RAM separately (32 GiB and 8 GiB),
+disables host-prefix retention, and leaves room for staging and the operating system.
+Adjust the RAM caps to the actual cgroup/host availability; they are not total RSS limits.
+
+```bash
+model=/absolute/path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer
+build-sm86/apps/ninfer-serve "$model" --host 127.0.0.1 --port 8081 \
+  --devices 0,1,2,3,4 --tensor-parallel --tensor-attention balanced \
+  --expert-residency host --expert-host-mib 32768 --expert-locked-mib 8192 \
+  --host-cache-mib 0 --kv-dtype fp8 --max-context 524288 --max-concurrency 2 \
+  --prefill-chunk 4096 --cuda-graph
+```
+
+`--tensor-parallel-transport auto` (the default) chooses a direct peer route whenever
+verified, preferring writes for the MoE exchange. For an exact staged control, change only
+`--tensor-parallel-transport host`. Forced `peer-read` and `peer-write` exercise both
+direct paths and require verified bidirectional access between rank 0 and every other rank;
+a missing direction raises a startup error. The holder path in automatic mode still prefers
+both copies on the root to handle borrowed VMM activations. Compared with the old shared host
+download, the startup log reports how many bytes of pinned activation staging remain; it
+does not count the memory used for host expert weights. For Nano with five GPUs, 4096-token
+chunks, 10 experts per token and fully verified P2P, the MoE exchange avoids 492.3125 MiB
+of pinned activation staging (2 × 4096 × (768 × 2 + 10 × 4) + 2 × 4 × 4096 × 10 × 768 × 2
+bytes). This is an allocation calculation, not a throughput measurement.
+
+Keep `--expert-cache-mib` unset for elastic expert storage. Remove `--fast-prefill` and
+`--kv-page-budget` if copied from another configuration. The log names each remote
+attention owner and each direction's activation transport (P2P write, P2P read or pinned host).
+The two requested slots account for 5.125 GiB of target FP8 rows
+(8 × 656 bytes × 1,048,576 positions), plus 1.25 GiB for MTP's existing BF16 rows if enabled,
+recurrent states, workspaces, matrices and expert banks. This is a byte calculation, not a
+measurement of VRAM usage or a claim that the five-card server has passed startup. A smaller
+`--prefill-chunk` reduces workspace at the expense of prompt throughput. If comparing
+performance, hold the expert split, host limits, prefill chunk, sampling, speculative settings,
+input token counts, and GPU clocks constant. On the existing build, two full long contexts may
+not fit, so compare a common shorter context separately.
+
+#### Qualification
+
+```bash
+ctest --test-dir build-sm86 -R 'ninfer_mistral5_attention_placement_test|ninfer_multi_gpu_test' --output-on-failure
+export NINFER_MISTRAL5_ARTIFACT="$model"
+export NINFER_MISTRAL5_DEVICES=0,1,2,3,4
+ctest --test-dir build-sm86 -R 'ninfer_mistral5_distributed_attention_.*real_test' -V
+# Optional MTP and rejected-draft coverage:
+NINFER_MISTRAL5_TEST_MTP=1 ctest --test-dir build-sm86 \
+  -R 'ninfer_mistral5_distributed_attention_.*real_test' -V
+# Matched auto-P2P vs host; then forced read and forced write on fully connected GPUs:
+NINFER_MISTRAL5_TEST_BALANCED=1 NINFER_MISTRAL5_TEST_EXPERT_P2P=1 \
+  ctest --test-dir build-sm86 -R ninfer_mistral5_distributed_attention_real_test -V
+NINFER_MISTRAL5_TEST_BALANCED=1 NINFER_MISTRAL5_TEST_FORCE_PEER=1 \
+  ctest --test-dir build-sm86 -R ninfer_mistral5_distributed_attention_real_test -V
+# Exercise owner-only VMM wide prefill with a forced receiver-side P2P transport:
+NINFER_MISTRAL5_TEST_BALANCED=1 NINFER_MISTRAL5_TEST_WIDE=1 NINFER_MISTRAL5_TEST_TRANSPORT=peer-read \
+  ctest --test-dir build-sm86 -R ninfer_mistral5_distributed_attention_slots_real_test -V
+# Full allocation AND two live 524288-position slots (very expensive prefill):
+NINFER_MISTRAL5_LONG_CONTEXT=1 ctest --test-dir build-sm86 \
+  -R ninfer_mistral5_distributed_attention_slots_real_test -V
+# Balanced GDP state, cross-placement image restore, checkpoint, holds, branch and draft rollback:
+NINFER_MISTRAL5_TEST_BALANCED=1 NINFER_MISTRAL5_TEST_MTP=1 ctest --test-dir build-sm86 \
+  -R 'ninfer_mistral5_distributed_attention_.*real_test' -V
+# Wide prefill forces an actual borrowed VMM scratch (fails if startup shrinks below 4096):
+NINFER_MISTRAL5_TEST_BALANCED=1 NINFER_MISTRAL5_TEST_WIDE=1 ctest --test-dir build-sm86 \
+  -R ninfer_mistral5_distributed_attention_slots_real_test -V
+# Fixed allocations and remote state (short context, separate from the wide-loan test):
+NINFER_MISTRAL5_TEST_BALANCED=1 NINFER_MISTRAL5_TEST_FIXED_CACHE=1 ctest --test-dir build-sm86 \
+  -R ninfer_mistral5_distributed_attention_slots_real_test -V
+# Two full live histories retained on the balanced owners:
+NINFER_MISTRAL5_TEST_BALANCED=1 NINFER_MISTRAL5_LONG_CONTEXT=1 ctest --test-dir build-sm86 \
+  -R ninfer_mistral5_distributed_attention_slots_real_test -V
+```
+
+The host-only test checks placement and disjoint cache offsets for five devices, incremental
+workspace budgets, 2,000 deterministic cases of exact granule union/growth against a bitmap,
+and all 1,024 five-GPU topology/transport-policy combinations for mixed host/P2P fallback.
+The short Engine test compares greedy outputs, repeated and altered neighbouring sequences,
+eager versus graph execution and matched wall/phase timings. The StageLink test covers both
+verified P2P directions, owner-only VMM bridged on a simulated asymmetric path, and the staged
+fallback. Its expert-exchange path reuses the same root pack across five successive calls, checks
+every returned byte, compares graph memcpy nodes and pinned slot sizes against the actual topology,
+and replays the graph with different sentinels. Both ordinary receipt and root-joined host-service
+graph modes are exercised. The slots test checks actual remote allocations and per-slot growth and reclamation,
+invalid and valid image save/restore, graph decode and rollback after a rejected draft. Its full-context mode explicitly retains both histories until
+a batched decode has reached the context ceiling. GPU tests are opt-in and need a real artifact
+and free GPUs; timings and correctness on CMP 90HX still need execution. No measured
+throughput regression or improvement is claimed.
+
 ## Prefix reuse
 
 Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken

@@ -3,6 +3,8 @@
 #include "models/mistral5/kv_rows.h"
 #include "models/mistral5/lora.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/model_enums.h"
+#include "core/stage_link.h"
 #include "models/mistral5/model.h"
 #include "models/expert_profile.h"
 #include "models/score_rows.h"
@@ -62,6 +64,9 @@ struct Options {
     // empty, to each device's room and bus speed.
     bool expert_parallel{};
     std::vector<double> expert_split;
+    // The distributed mixer modes opt into direct P2P for both holders and experts.
+    // Auto prefers verified peer access; Host supplies a matched staged comparison.
+    TensorParallelTransport tensor_transport = TensorParallelTransport::Auto;
     // The frontend's cache of encoded images: an image it holds is copied in, not encoded again,
     // and an encoded one goes to it.
     qwen3_5::VisionEmbeddings embeddings;
@@ -128,6 +133,8 @@ public:
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
     std::string expert_cpu_description() const; // ExpertDelivery::cpu_description
+    std::pair<LinkTransport, LinkTransport> expert_transport(std::size_t rank) const;
+    std::size_t expert_exchange_staging_bytes() const;
     // Each device's experts [first, last) under expert parallelism; empty otherwise.
     std::vector<std::pair<std::uint32_t, std::uint32_t>> expert_ranges() const;
 

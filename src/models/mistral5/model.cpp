@@ -1,4 +1,5 @@
 #include "models/mistral5/model.h"
+#include "models/mistral5/attention_placement.h"
 #include "artifact/views.h"
 #include "core/tensor_split.h"
 #include "core/weight_view.h"
@@ -119,18 +120,25 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     std::string component = "text/";
     // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, or ggml blocks on the
     // device, a Weight the one format `type`. `on`: the device rank that holds the next matrices.
+    const bool relocated_attention =
+        std::ranges::any_of(ranks_of.attention, [](int r) { return r != 0; }) ||
+        std::ranges::any_of(ranks_of.gdp, [](int r) { return r != 0; });
     int on    = 0;
     auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
                     QType type                = QType::BF16,
                     artifact::Residency where = artifact::Residency::Device) {
         constexpr bool matrix = std::is_same_v<std::remove_reference_t<decltype(slot)>, Matrix>;
-        auto ref = binder.parameter(component + name, shape, where,
-                                    matrix ? std::nullopt : std::optional(type));
+        // Small indexer vectors may share an artifact object (for example a zero bias).
+        // Like tensor-parallel replicas in Muse, give the remote consumer its own full piece.
+        const bool replica = !matrix && on != 0 && where == artifact::Residency::Device;
+        auto ref =
+            binder.parameter(component + name, shape, replica ? artifact::Residency::Values : where,
+                             matrix ? std::nullopt : std::optional(type));
         if (ref.binding.parts.size() != 1 || ref.binding.parts[0].begin != 0) {
             throw artifact::ArtifactError(name +
                                           " needs a contiguous weight at the start of its object");
         }
-        const auto object = ref.binding.parts.front().object;
+        auto object       = ref.binding.parts.front().object;
         Weight* data      = nullptr;
         if constexpr (matrix) {
             const auto& geometry = reader.geometry(object);
@@ -156,7 +164,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                     name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows, or ggml "
                            "blocks");
             }
-            if (on != 0) {
+            if (on != 0 || (where == artifact::Residency::Device && relocated_attention)) {
                 binder.device_rank(object, std::size_t(on));
                 slot.rank = on;
             }
@@ -167,6 +175,21 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             }
             data = &slot.data;
         } else {
+            if (replica) {
+                const auto& stored_shape = reader.geometry(object).shape;
+                if (stored_shape.empty() || stored_shape.size() > 2) {
+                    throw artifact::ArtifactError(
+                        name + ": remote mixer operand must be a vector or matrix");
+                }
+                // Copy the original stored representation, even if a logical binding
+                // reshapes a contiguous object. The remote consumer reads the same bytes.
+                artifact::ObjectSelection piece;
+                piece.rows    = {{0, stored_shape.size() == 1 ? 1 : stored_shape[0]}};
+                piece.columns = {{0, stored_shape.back()}};
+                object        = binder.select_device(object, std::move(piece), std::size_t(on));
+                ref.binding.parts.front().object = object;
+                ref.residency                    = artifact::Residency::Device;
+            }
             data = &slot;
         }
         if (where == artifact::Residency::Device) { pending.emplace_back(data, object); }
@@ -260,6 +283,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         const auto a = p + "attention/";
         if (l.kind == 'M') {
             l.state = out.recurrent++;
+            on      = ranks_of.gdp_rank(std::size_t(i));
             bind(l.q, a + "wq/weight", {gdp_q, hidden});
             bind(l.k, a + "wk/weight", {gdp_k, hidden});
             bind(l.v, a + "wv/weight", {gdp_v, hidden});
@@ -273,8 +297,11 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             bind(l.dt, a + "decay/dt_bias", {heads});
             bind(l.o_norm, a + "o_norm/weight", {gdp_out});
             bind(l.out, a + "wo/weight", {hidden, gdp_out});
+            on = 0;
         } else {
             l.state = out.attention++;
+            // MTP keeps its separate BF16 cache on rank zero; target DSA moves as a unit.
+            on = drafting ? 0 : ranks_of.attention_rank(std::size_t(i));
             bind(l.q, a + "wq/weight", {attention_width, hidden});
             bind(l.k, a + "wk/weight", {256, hidden});
             bind(l.v, a + "wv/weight", {256, hidden});
@@ -287,6 +314,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             bind(l.idx_bias, j + "q_input_norm/bias", {hidden});
             bind(l.idx_k_norm, j + "k_norm/weight", {128});
             bind(l.idx_k_bias, j + "k_norm/bias", {128});
+            on = 0;
         }
         if (!drafting && pattern[i + 1] != 'E') { continue; }
         l.bank = out.routed++;
@@ -474,7 +502,8 @@ constexpr std::uint64_t kSpanRoom =
 MatrixRanks place_matrices(const artifact::Reader& reader,
                            const std::function<bool(std::string_view)>& loaded,
                            std::span<const std::uint64_t> free_bytes, std::uint64_t state_bytes,
-                           double share) {
+                           double share, std::uint64_t attention_bytes,
+                           std::uint64_t gdp_state_bytes) {
     // Another device's own part: the exchange, its transfer banks and a cache worth the name.
     constexpr std::uint64_t kPeerRoom = std::uint64_t(4) << 30;
     // What the count may lack of what the executor asks for.
@@ -483,6 +512,8 @@ MatrixRanks place_matrices(const artifact::Reader& reader,
     const std::string_view pattern = flash ? Flash::pattern : Nano::pattern;
     MatrixRanks out;
     out.mlp.assign(pattern.size() + 1, 0);
+    out.attention.assign(pattern.size(), 0);
+    out.gdp.assign(pattern.size(), 0);
     const auto with = [&](const std::string& prefix) {
         return stored_bytes(reader,
                             [&](std::string_view name) { return name.starts_with(prefix); });
@@ -495,8 +526,49 @@ MatrixRanks place_matrices(const artifact::Reader& reader,
     const auto bank =
         std::uint64_t(double(with(block(pattern.find('E') - 1) + "experts/")) * share);
     // One bank and no span are enough to start.
-    const std::uint64_t least = stored_bytes(reader, loaded) + state_bytes + workspace + bank;
-    if (least + kSpare <= free_bytes[0]) { return out; }
+    std::uint64_t least = stored_bytes(reader, loaded) + state_bytes + workspace + bank;
+    std::vector<std::uint64_t> room(free_bytes.begin(), free_bytes.end());
+    std::vector<std::uint64_t> mixer_workspace(room.size(), 0);
+    // Each target DSA has one KV head: splitting heads cannot distribute its index, keys and
+    // values. Move a whole attention sublayer instead, with all its matrices and both sequences'
+    // maximum FP8 cache rows. The peer also needs its own score/projection workspace.
+    if (attention_bytes && room.size() > 1) {
+        constexpr std::uint64_t peer_attention_workspace = std::uint64_t(768) << 20;
+        const auto desired = least + bank + (flash ? kSpanRoom<Flash> : kSpanRoom<Nano>);
+        auto target        = desired > room[0] ? desired - room[0] : 0;
+        std::vector<std::uint64_t> payloads(pattern.size());
+        for (std::size_t i = 0; i < pattern.size(); ++i) {
+            if (pattern[i] == '*') {
+                payloads[i] = with(block(i) + "attention/") + attention_bytes;
+            }
+        }
+        if (gdp_state_bytes) { target = balanced_target(payloads, room.size(), target); }
+        auto placed =
+            distribute_attention(payloads, room, target, kPeerRoom, peer_attention_workspace,
+                                 mixer_workspace);
+        out.attention = std::move(placed.ranks);
+        least -= std::min(least, placed.moved);
+    }
+    if (gdp_state_bytes && room.size() > 1) {
+        // GDP and DSA reuse their largest projection scratch; the per-rank combined estimate
+        // leaves room for DSA's additional index workspaces. The exact allocation is checked
+        // at startup, with smaller prompt chunks retried before rejecting the requested layout.
+        constexpr std::uint64_t peer_gdp_workspace = std::uint64_t(1024) << 20;
+        std::vector<std::uint64_t> payloads(pattern.size());
+        for (std::size_t i = 0; i < pattern.size(); ++i) {
+            if (pattern[i] == 'M') {
+                payloads[i] = with(block(i) + "attention/") + gdp_state_bytes;
+            }
+        }
+        const auto desired = least + bank + (flash ? kSpanRoom<Flash> : kSpanRoom<Nano>);
+        const auto relief  = desired > room[0] ? desired - room[0] : 0;
+        auto placed =
+            distribute_attention(payloads, room, balanced_target(payloads, room.size(), relief),
+                                 kPeerRoom, peer_gdp_workspace, mixer_workspace);
+        out.gdp = std::move(placed.ranks);
+        least -= std::min(least, placed.moved);
+    }
+    if (least + kSpare <= room[0]) { return out; }
     // Where matrices must go anyway, prompts get their second bank and whole spans.
     const std::uint64_t need = least + bank + (flash ? kSpanRoom<Flash> : kSpanRoom<Nano>);
     std::vector<int*> ranks{&out.head};
@@ -514,7 +586,7 @@ MatrixRanks place_matrices(const artifact::Reader& reader,
     for (std::size_t i = pattern.size() - 1; i-- > 0;) {
         if (pattern[i + 1] == 'E') { may_move(out.mlp[i], block(i) + "shared_experts/"); }
     }
-    const auto placed = relieve_first_rank(bytes, need, free_bytes, kPeerRoom);
+    const auto placed = relieve_first_rank(bytes, need, room, kPeerRoom);
     for (std::size_t i = 0; i < placed.size(); ++i) { *ranks[i] = placed[i]; }
     return out;
 }

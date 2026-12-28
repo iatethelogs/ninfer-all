@@ -1,4 +1,5 @@
 #include "models/mistral5/executor.h"
+#include "models/mistral5/attention_placement.h"
 
 #include "core/decode_graph.h"
 #include "models/weight_read_ahead.h"
@@ -59,18 +60,51 @@ void check_blas(cublasStatus_t status) {
 
 struct Blas {
     cublasHandle_t handle{};
+    int device = 0;
 
-    Blas() { check_blas(cublasCreate(&handle)); }
+    Blas() {
+        CUDA_CHECK(cudaGetDevice(&device));
+        check_blas(cublasCreate(&handle));
+    }
 
-    Blas(Blas&& other) noexcept : handle(std::exchange(other.handle, nullptr)) {}
+    Blas(Blas&& other) noexcept : handle(std::exchange(other.handle, nullptr)), device(other.device) {}
 
     Blas& operator=(Blas&& other) noexcept {
         std::swap(handle, other.handle);
+        std::swap(device, other.device);
         return *this;
     }
 
     ~Blas() {
-        if (handle) { cublasDestroy(handle); }
+        if (handle) {
+            // Holds also unwind if a later rank's startup allocation fails.
+            try {
+                DeviceBinding bind(device);
+                (void)cublasDestroy(handle);
+            } catch (...) {}
+        }
+    }
+};
+
+// A peer stream must be released even when Core's constructor throws and the engine retries
+// with a smaller prefill chunk. The owner outlives the delivery and its buffers.
+struct OwnedPeerStream {
+    int device;
+    cudaStream_t stream = nullptr;
+
+    explicit OwnedPeerStream(int id) : device(id) {
+        DeviceBinding bind(device);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    }
+    OwnedPeerStream(const OwnedPeerStream&) = delete;
+    OwnedPeerStream& operator=(const OwnedPeerStream&) = delete;
+    ~OwnedPeerStream() {
+        if (!stream) { return; }
+        try {
+            DeviceBinding bind(device);
+            (void)ninfer::wait_for_stream(stream);
+            (void)cudaStreamDestroy(stream);
+        } catch (...) {}
     }
 };
 
@@ -109,18 +143,28 @@ struct Caches {
     GrowableRegion region;
     void* p = nullptr;
     std::size_t bytes = 0;
-    std::uint32_t backed = 0; // positions backed in every layer
+};
+
+struct RankedState {
+    std::vector<DeviceBuffer> rank;
+    std::size_t bytes = 0; // bytes in canonical logical order, all ranks together
+
+    [[nodiscard]] std::size_t local_bytes(std::size_t r) const {
+        return r < rank.size() ? rank[r].bytes : 0;
+    }
 };
 
 struct Sequence {
     std::uint32_t position{};
     std::uint32_t proposed{};
     std::size_t trail_offset{};
-    Caches kv;
-    DeviceBuffer recurrence, checkpoint, image;
+    std::vector<Caches> kv;   // one contiguous region on each owning rank
+    std::uint32_t backed = 0; // committed positions across every rank
+    RankedState recurrence, checkpoint;
+    DeviceBuffer image;
     // Banned words (Options::holds): the state after the first `held_at` tokens, where a hold
     // began; hold_wanted, the position whose state the round that commit() keeps is to leave there.
-    DeviceBuffer held;
+    RankedState held;
     std::optional<std::uint32_t> held_at, hold_wanted;
     // A sealed cache's edge store, Core::edge_slot a layer, the checkpoint's and, with holds, the
     // one where the hold began. Pages [1, sealed) of every target layer are sealed, and pages
@@ -177,6 +221,13 @@ struct Core : Products {
     }
     std::uint64_t kv_fixed = 0; // the bytes that do not grow
     std::atomic<std::uint64_t> kv_backed{0};
+    std::vector<std::size_t> cache_rank, cache_offset, rank_row_bytes;
+    std::vector<std::uint64_t> rank_kv_bytes, rank_kv_fixed;
+    std::unique_ptr<std::atomic<std::uint64_t>[]> rank_kv_backed;
+    bool distributed_attention = false;
+    bool distributed_recurrence = false;
+    std::vector<std::size_t> state_rank, state_offset, rank_state_bytes;
+    std::size_t last_hidden_offset = 0;
     // The shared KV page pool (Options::kv_page_budget_bytes) behind the sequences' caches, which
     // give their granules back to it before it goes.
     std::unique_ptr<KvPagePool> pages;
@@ -207,7 +258,8 @@ struct Core : Products {
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
     DeviceBuffer scratch, logits, tokens, position, streams, indices, scores, top;
-    DeviceBuffer router, weights, branch, routing;
+    DeviceBuffer router, weights, routing;
+    RankedState branch;
     int index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
@@ -218,6 +270,7 @@ struct Core : Products {
     // rows beside its own before combine(): every pair's row is the one a single device computes.
     // A hot placement (Model::owners) first numbers the routes in its order (`place`).
     struct Peer {
+        std::unique_ptr<OwnedPeerStream> owned_stream;
         cudaStream_t stream = nullptr;
         // Its CPU share of a narrow call's misses (outlives `delivery`, whose service calls it).
         std::unique_ptr<CpuExperts> cpu;
@@ -249,11 +302,17 @@ struct Core : Products {
     struct Holder {
         std::optional<Products> products;
         std::unique_ptr<StageLink> down, up;
-        DeviceBuffer rows, middle; // the input, and an MLP's inner rows or the head's logits
+        DeviceBuffer rows, middle; // input and output/intermediate rows
+        // DSA ranks take the position cells dynamically (including inside replayed graphs).
+        std::unique_ptr<StageLink> positions_link;
+        DeviceBuffer positions, attention_scratch, attention_scores, attention_top;
         std::size_t slot = 0;
     };
 
     std::vector<Holder> holders; // by rank, empty where the first device holds every matrix
+    // Only where the peer must issue a copy touching rank 0 (topology or forced policy).
+    // VMM prompt loans are mapped for their owner only; bridge them via ordinary device memory.
+    DeviceBuffer holder_bridge;
     DeviceBuffer place;       // a hot placement's position of every expert of every MoE layer
     // Per-slot and ordered pair graphs, adapted from Kim OpenSourcer's E2 and B2
     // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
@@ -286,11 +345,23 @@ struct Core : Products {
 
     struct Mark {
         cudaEvent_t event = nullptr;
+        int device = 0;
 
-        Mark() { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+        Mark() {
+            CUDA_CHECK(cudaGetDevice(&device));
+            CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
 
-        ~Mark() { (void)cudaEventDestroy(event); }
+        ~Mark() {
+            try {
+                DeviceBinding bind(device);
+                (void)cudaEventDestroy(event);
+            } catch (...) {}
+        }
     } forked, joined;
+
+    std::unique_ptr<Mark> state_ready;
+    std::vector<std::unique_ptr<Mark>> state_done; // per non-root state owner
 
     ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
@@ -330,7 +401,7 @@ struct Core : Products {
     B* prompt_scratch                          = nullptr;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
-    DeviceBuffer verification_trail;
+    RankedState verification_trail;
     // A sealed cache (KvForm::Index, docs/maintainer/sealed-kv.md): a target layer's cache holds the
     // rows of its index keys, then the pages of its keys, then those of its values, context_rows
     // positions each; a sequence's edge store holds each layer's first page and its last three. A
@@ -347,16 +418,114 @@ struct Core : Products {
     std::vector<DeviceBuffer> resident_tables;
 
     // One sequence's rows of a call: all of them, or beside other sequences' a few from `first` on.
+    struct TrailRef {
+        std::size_t row = 0;
+        bool active     = false;
+    };
     struct Part {
         Sequence* sequence;
         int first, n;
-        kernels::Trail trail;
+        TrailRef trail;
     };
 
     using Parts = std::span<const Part>;
 
     std::size_t recurrent_bytes() const {
         return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
+    }
+
+    void plan_recurrence() {
+        state_rank.assign(model.recurrent, 0);
+        for (const Layer& l : model.layers) {
+            if (l.kind == 'M') { state_rank.at(l.state) = std::size_t(l.q.rank); }
+        }
+        auto layout = attention_cache_layout(
+            state_rank, std::vector<std::size_t>(state_rank.size(), state_stride), device.size());
+        state_offset       = std::move(layout.offsets);
+        rank_state_bytes   = std::move(layout.rank_row_bytes);
+        last_hidden_offset = rank_state_bytes[0];
+        if (model.mtp) { rank_state_bytes[0] += hidden * sizeof(B); }
+        distributed_recurrence = std::ranges::any_of(state_rank, [](auto r) { return r != 0; });
+        if (distributed_recurrence) {
+            if (!options.expert_parallel) {
+                throw std::invalid_argument("Mistral 5: remote GDP requires expert parallelism");
+            }
+            state_ready = std::make_unique<Mark>();
+            state_done.resize(device.size());
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                if (!rank_state_bytes[r]) { continue; }
+                RankBinding bind(device, r);
+                state_done[r] = std::make_unique<Mark>();
+            }
+        }
+    }
+
+    RankedState allocate_state(std::size_t rows) {
+        RankedState out;
+        out.bytes = rows * recurrent_bytes();
+        out.rank.resize(device.size());
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            if (!rank_state_bytes[r]) { continue; }
+            RankBinding bind(device, r);
+            out.rank[r] = DeviceBuffer(rows * rank_state_bytes[r]);
+        }
+        return out;
+    }
+
+    void charge_state(const RankedState& state) {
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            rank_kv_bytes[r] += state.local_bytes(r);
+            rank_kv_fixed[r] += state.local_bytes(r);
+        }
+    }
+
+    // State controls run outside decode graph capture, ordered after the graph on the root
+    // stream. Local copies on every owner run concurrently and rejoin the root stream. State
+    // itself never crosses GPUs even during a recurrent rollback or snapshot.
+    template <class Work>
+    void state_operation(Work&& work) {
+        if (distributed_recurrence) { CUDA_CHECK(cudaEventRecord(state_ready->event, stream)); }
+        if (rank_state_bytes[0]) { work(0, stream); }
+        if (!distributed_recurrence) { return; }
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            if (!rank_state_bytes[r]) { continue; }
+            RankBinding bind(device, r);
+            const auto queue = peers[r].stream;
+            CUDA_CHECK(cudaStreamWaitEvent(queue, state_ready->event, 0));
+            work(r, queue);
+            CUDA_CHECK(cudaEventRecord(state_done[r]->event, queue));
+        }
+        for (std::size_t r = 1; r < device.size(); ++r) {
+            if (rank_state_bytes[r]) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, state_done[r]->event, 0));
+            }
+        }
+    }
+
+    void zero_state(RankedState& state) {
+        state_operation([&](std::size_t r, cudaStream_t queue) {
+            auto& local = state.rank[r];
+            if (local.bytes) { CUDA_CHECK(cudaMemsetAsync(local.p, 0, local.bytes, queue)); }
+        });
+    }
+
+    void copy(const RankedState& src, RankedState& dst) { copy(src, dst, dst.bytes); }
+
+    void copy(const RankedState& src, RankedState& dst, std::size_t bytes, std::size_t from = 0) {
+        const auto logical = recurrent_bytes();
+        if (bytes != dst.bytes || from > src.bytes || bytes > src.bytes - from || bytes % logical ||
+            from % logical) {
+            throw std::logic_error("Mistral 5: invalid recurrent state copy");
+        }
+        const auto row = from / logical;
+        state_operation([&](std::size_t r, cudaStream_t queue) {
+            auto& target       = dst.rank[r];
+            const auto* source = static_cast<const std::byte*>(src.rank[r].p);
+            if (target.bytes) {
+                CUDA_CHECK(cudaMemcpyAsync(target.p, source + row * rank_state_bytes[r],
+                                           target.bytes, cudaMemcpyDeviceToDevice, queue));
+            }
+        });
     }
 
     // The target layers keep their caches in the rows of --kv-dtype (kv_rows.h); the MTP layer,
@@ -400,8 +569,41 @@ struct Core : Products {
         return options.image_blocks ? whole_image_blocks(position) : 0;
     }
 
+    void plan_caches() {
+        cache_rank.assign(model.attention, 0);
+        for (const Layer& l : model.layers) {
+            if (l.kind == '*') { cache_rank.at(l.state) = std::size_t(l.q.rank); }
+        }
+        // The MTP layer, when present, stays on rank zero.
+        std::vector<std::size_t> rows(model.attention);
+        for (int i = 0; i < model.attention; ++i) { rows[i] = row_bytes(i); }
+        auto layout    = attention_cache_layout(cache_rank, rows, device.size());
+        cache_offset   = std::move(layout.offsets);
+        rank_row_bytes = std::move(layout.rank_row_bytes);
+        rank_kv_bytes.assign(device.size(), 0);
+        rank_kv_fixed.assign(device.size(), 0);
+        rank_kv_backed = std::make_unique<std::atomic<std::uint64_t>[]>(device.size());
+        for (int i = 0; i < model.attention; ++i) {
+            const auto rank = cache_rank[i];
+            distributed_attention |= rank != 0;
+        }
+        if (distributed_attention) {
+            if (sealed_kv || options.kv_page_budget_bytes || !options.expert_parallel) {
+                throw std::invalid_argument(
+                    "Mistral 5: distributed attention needs independent rank caches");
+            }
+            // Stable virtual addresses on every owner, or fixed caches everywhere.
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                if (rank_row_bytes[r] && !vmm::granularity(device.rank(r).device)) {
+                    growing = false;
+                }
+            }
+        }
+    }
+
     void* layer_cache(const Sequence& s, int state) const {
-        return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * context_rows;
+        return static_cast<std::byte*>(s.kv[cache_rank[state]].p) +
+               cache_offset[state] * context_rows;
     }
 
     // A sealed layer's pages and edge store of `s` for a call of n tokens.
@@ -475,8 +677,8 @@ struct Core : Products {
     }
 
     B* last_hidden(Sequence& s) const {
-        return reinterpret_cast<B*>(static_cast<std::byte*>(s.recurrence.p) +
-                                    model.recurrent * state_stride);
+        return reinterpret_cast<B*>(static_cast<std::byte*>(s.recurrence.rank[0].p) +
+                                    last_hidden_offset);
     }
 
     Core(const Model& m, DeviceContext& context, Options opt)
@@ -509,11 +711,12 @@ struct Core : Products {
             ops::sealed::load_selected(256, options.sealed_kv);
             ops::sealed::load_sparse(options.sealed_kv);
         }
+        plan_caches();
+        plan_recurrence();
         if (options.trail_rows) {
-            verification_trail = DeviceBuffer(options.trail_rows * recurrent_bytes());
-            memory.trail_bytes = verification_trail.bytes;
-            memory.kv_bytes += memory.trail_bytes;
-            kv_fixed += memory.trail_bytes;
+            verification_trail = allocate_state(options.trail_rows);
+            memory.trail_bytes = verification_trail.local_bytes(0);
+            charge_state(verification_trail);
         }
         image_floors.assign(options.sequences);
         if (options.kv_page_budget_bytes) {
@@ -521,28 +724,43 @@ struct Core : Products {
                                                  device.rank(0).device, options.sequences, 256);
         }
         for (auto& s : sequences) {
-            s.recurrence = DeviceBuffer(recurrent_bytes());
-            s.kv.bytes   = position_bytes() * context_rows;
-            if (pages) {
-                // The pool's granules, as far as the sequence's grant reaches in every layer.
-                s.kv.region     = GrowableRegion(s.kv.bytes, pages->region_options());
-                s.kv.p          = s.kv.region.data();
-                const auto slot = std::uint32_t(&s - sequences.data());
-                for (int i = 0; i < model.attention; ++i) {
-                    each_plane(i, [&](std::size_t plane, std::size_t row) {
-                        pages->add(slot, s.kv.region, position_bytes(i) * context_rows + plane, 1,
-                                   0, row, context_rows);
-                    });
+            s.recurrence = allocate_state(1);
+            charge_state(s.recurrence);
+            s.kv.resize(device.size());
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                auto& kv = s.kv[r];
+                kv.bytes = rank_row_bytes[r] * context_rows;
+                if (!kv.bytes) { continue; }
+                RankBinding bind(device, r);
+                if (pages) {
+                    // The single-rank page pool's granules, as far as the grant reaches.
+                    kv.region       = GrowableRegion(kv.bytes, pages->region_options());
+                    kv.p            = kv.region.data();
+                    const auto slot = std::uint32_t(&s - sequences.data());
+                    for (int i = 0; i < model.attention; ++i) {
+                        each_plane(i, [&](std::size_t plane, std::size_t row) {
+                            pages->add(slot, kv.region, cache_offset[i] * context_rows + plane, 1,
+                                       0, row, context_rows);
+                        });
+                    }
+                } else if (growing) {
+                    kv.region = GrowableRegion(kv.bytes, {.device = device.rank(r).device});
+                    kv.p      = kv.region.data();
+                } else {
+                    kv.owned = DeviceBuffer(kv.bytes);
+                    kv.p     = kv.owned.p;
                 }
-            } else if (growing) {
-                s.kv.region = GrowableRegion(s.kv.bytes, {.device = device.rank(0).device});
-                s.kv.p      = s.kv.region.data();
-            } else {
-                s.kv.owned = DeviceBuffer(s.kv.bytes);
-                s.kv.p     = s.kv.owned.p;
+                if (!pages) {
+                    rank_kv_bytes[r] += growing ? kv.region.bytes() : kv.bytes;
+                    if (!growing) { rank_kv_fixed[r] += kv.bytes; }
+                }
             }
-            s.checkpoint = DeviceBuffer(s.recurrence.bytes);
-            if (options.holds) { s.held = DeviceBuffer(s.recurrence.bytes); }
+            s.checkpoint = allocate_state(1);
+            charge_state(s.checkpoint);
+            if (options.holds) {
+                s.held = allocate_state(1);
+                charge_state(s.held);
+            }
             if (sealed_kv) {
                 for (DeviceBuffer* edges : {&s.edges, &s.checkpoint_edges, &s.held_edges}) {
                     if (edges == &s.held_edges && !options.holds) { continue; }
@@ -550,11 +768,9 @@ struct Core : Products {
                     CUDA_CHECK(cudaMemsetAsync(edges->p, 0, edges->bytes, stream));
                 }
             }
-            const std::size_t fixed = s.recurrence.bytes + s.checkpoint.bytes +
-                                      s.held.bytes + s.edges.bytes + s.checkpoint_edges.bytes +
-                                      s.held_edges.bytes;
-            memory.kv_bytes += fixed + (pages ? 0 : s.kv.bytes);
-            kv_fixed += fixed + (growing || pages ? 0 : s.kv.bytes);
+            const std::size_t fixed = s.edges.bytes + s.checkpoint_edges.bytes + s.held_edges.bytes;
+            memory.kv_bytes += fixed;
+            kv_fixed += fixed;
         }
         if (pages) {
             pages->require_sequence("Mistral 5");
@@ -565,8 +781,10 @@ struct Core : Products {
             memory.kv_page_bytes     = pages->page_bytes();
             memory.kv_page_positions = pages->positions(0);
         }
+        memory.kv_bytes += rank_kv_bytes[0];
+        kv_fixed += rank_kv_fixed[0];
         memory.kv_grows = growing;
-        kv_backed       = kv_fixed;
+        count_backed();
         const std::size_t n    = options.prefill_chunk;
         auto reserve           = [&](DeviceBuffer& block, std::size_t bytes) {
             block = DeviceBuffer(bytes);
@@ -594,7 +812,8 @@ struct Core : Products {
             reserve(q8_plane, std::size_t(q8_band) * n * sizeof(float));
             reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
         }
-        reserve(branch, recurrent_bytes());
+        branch = allocate_state(1);
+        memory.workspace_bytes += branch.local_bytes(0);
         reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
         // A call's first positions, or those of every draft step of several sequences (propose()).
         reserve(position, std::max({kSpanChunks, std::uint32_t(kernels::projection_tokens),
@@ -605,9 +824,12 @@ struct Core : Products {
         reserve(weights, n * routes * sizeof(float));
         if (options.max_context > index_top) {
             index_rows = kernels::index_rows(options.max_context, n);
-            reserve(scores, index_rows * std::size_t(kernels::index_stride(options.max_context)) *
-                                sizeof(unsigned));
-            reserve(top, n * index_top * sizeof(int));
+            // The score and top scratch is needed only by ranks owning DSA (including MTP).
+            // A balanced root without either must not reserve another full score buffer.
+            if (rank_row_bytes[0]) {
+                reserve(scores, index_score_bytes());
+                reserve(top, index_top_bytes());
+            }
         }
         if (sealed_kv) {
             if (!top.p) { reserve(top, n * index_top * sizeof(int)); }
@@ -726,6 +948,12 @@ struct Core : Products {
         }
         if (options.expert_parallel) {
             make_holders();
+            if (growing && std::ranges::any_of(holders, [](const Holder& h) {
+                    return h.products && (h.down->transport() == LinkTransport::PeerRead ||
+                                          h.up->transport() == LinkTransport::PeerWrite);
+                })) {
+                reserve(holder_bridge, n * hidden * sizeof(B));
+            }
             plan_ranges();
         }
         span_tokens = plan_span();
@@ -741,13 +969,17 @@ struct Core : Products {
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * routes * sizeof(int));
+            const bool distributed = distributed_attention || distributed_recurrence;
+            const bool host = distributed && options.tensor_transport == TensorParallelTransport::Host;
             exchange = std::make_unique<ExpertParallelExchange>(
-                device, input_bytes(int(n)), n * routes * latent * sizeof(B), false, graph_waits);
+                device, input_bytes(int(n)), n * routes * latent * sizeof(B), host, graph_waits,
+                distributed && !host, options.tensor_transport == TensorParallelTransport::PeerRead);
             peers.resize(device.size());
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
                 Peer& peer = peers[r];
-                CUDA_CHECK(cudaStreamCreateWithFlags(&peer.stream, cudaStreamNonBlocking));
+                peer.owned_stream = std::make_unique<OwnedPeerStream>(device.rank(r).device);
+                peer.stream = peer.owned_stream->stream;
                 if (!holders.empty() && holders[r].products) {
                     holders[r].products->use_stream(peer.stream);
                 }
@@ -786,8 +1018,8 @@ struct Core : Products {
             // Where the sequences' caches cannot all reach max_context, they share the room there
             // is, when it holds one sequence's whole context: the Engine core admits a request
             // when the rows of its prompt and output fit beside the running requests'.
-            if (growing && options.share_context && options.sequences > 1 &&
-                unbacked() + keep + left > free && free > keep + left &&
+            if (growing && !distributed_attention && options.share_context &&
+                options.sequences > 1 && unbacked() + keep + left > free && free > keep + left &&
                 context <= free - keep - left) {
                 shared          = free - keep - left;
                 memory.kv_bytes = kv_fixed + shared;
@@ -804,6 +1036,25 @@ struct Core : Products {
                 throw DeviceMemoryExhausted("Mistral 5: a prompt chunk of " + std::to_string(n) +
                                             " tokens needs more memory than the device keeps "
                                             "beside the workspace; lower --prefill-chunk");
+            }
+        }
+        // Prove each remote rank can back all its slots before its expert cache takes the rest.
+        // Aggregate VRAM alone is not a valid admission budget.
+        if (distributed_attention) {
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                RankBinding bind(device, r);
+                std::size_t free = 0, total = 0;
+                CUDA_CHECK(cudaMemGetInfo(&free, &total));
+                const auto bank     = transfer_slot() * (ranges[r].second - ranges[r].first);
+                const auto headroom = growing && rank_row_bytes[r] ? kKvHeadroom : 0;
+                const auto lent     = peer_elastic(r) && kept_tokens < n ? peer_bytes(int(n)) : 0;
+                const auto required = unbacked(r) + launch_reserve() + headroom + 2 * bank + lent +
+                                      options.expert_cache_bytes.value_or(0);
+                if (required > free) {
+                    throw DeviceMemoryExhausted(
+                        "Mistral 5: rank " + std::to_string(r) +
+                        " lacks room for its attention caches, experts and prompt workspace");
+                }
             }
         }
         if (!m.banks.empty()) {
@@ -874,11 +1125,11 @@ struct Core : Products {
                     peer.cpu.first_core =
                         std::accumulate(threads.begin(), threads.begin() + std::ptrdiff_t(r), 0U);
                 }
-                // The attention caches live on the first device: no headroom for their growth
-                // here, and the cache gives memory back only to a prompt chunk's pair buffers.
-                peer.elastic         = peers[r].elastic;
-                peer.keep_free_bytes = launch_reserve();
-                peer.residents             = expert_residents(m.storage_stats().device_bytes(r));
+                peer.elastic = peers[r].elastic;
+                peer.keep_free_bytes =
+                    launch_reserve() + (growing && rank_row_bytes[r] ? kKvHeadroom : 0);
+                peer.residents = expert_residents(m.storage_stats().device_bytes(r),
+                                                  rank_kv_fixed[r], holder_bytes(r));
                 // The delivery serves the calls on the rank's own stream.
                 RankContext rank   = device.rank(r);
                 rank.stream        = peers[r].stream;
@@ -889,7 +1140,12 @@ struct Core : Products {
     }
 
     ~Core() {
-        if (growing) { (void)ninfer::wait_for_stream(stream); }
+        // Whole-pass graphs execute peer work as part of the root launch, not as ordinary work
+        // queued on a peer stream. Drain the root before destroying any remote allocation.
+        if (growing || !holders.empty() || !peers.empty()) {
+            (void)ninfer::wait_for_stream(stream);
+        }
+        for (auto& g : graphs) { g = {}; }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
             if (!peer.stream) { continue; }
@@ -900,7 +1156,17 @@ struct Core : Products {
             peer.intermediate = {};
             peer.workspace    = {};
             if (!holders.empty()) { holders[r] = {}; }
-            (void)cudaStreamDestroy(peer.stream);
+            for (auto& seq : sequences) {
+                seq.kv[r] = {};
+                for (auto* st : {&seq.recurrence, &seq.checkpoint, &seq.held}) {
+                    if (r < st->rank.size()) { st->rank[r] = {}; }
+                }
+            }
+            if (r < verification_trail.rank.size()) { verification_trail.rank[r] = {}; }
+            if (r < branch.rank.size()) { branch.rank[r] = {}; }
+            if (r < state_done.size()) { state_done[r].reset(); }
+            peer.owned_stream.reset();
+            peer.stream = nullptr;
         }
         exchange.reset();
     }
@@ -929,56 +1195,61 @@ struct Core : Products {
     template <class Fn>
     void layer_rows(int i, std::uint32_t positions, Fn&& fn) const {
         each_plane(i, [&](std::size_t plane, std::size_t row) {
-            fn(position_bytes(i) * context_rows + plane, std::size_t(positions) * row);
+            fn(cache_offset[i] * context_rows + plane, std::size_t(positions) * row);
         });
     }
 
-    // Device bytes the growing caches may still take.
-    std::size_t unbacked() const {
-        if (pages) { return 0; } // the pool's granules exist already
+    // Device bytes the growing caches may still take on one rank.
+    std::size_t unbacked(std::size_t rank = 0) const {
+        if (pages) { return 0; }
         std::size_t bytes = 0;
         for (const Sequence& s : sequences) {
-            if (s.kv.region) { bytes += s.kv.region.bytes() - s.kv.region.mapped_bytes(); }
+            const auto& region = s.kv[rank].region;
+            if (region) { bytes += region.bytes() - region.mapped_bytes(); }
         }
         return bytes;
     }
 
-    // The device bytes of a sequence's caches backed to `positions`, to the 256-position tile that
-    // holds them as back() maps them: the granules each layer's planes touch.
+    std::vector<CacheRange> rank_cache_ranges(const Sequence& s, std::size_t rank,
+                                               std::uint32_t positions) const {
+        const auto& region = s.kv[rank].region;
+        if (!region || !positions) { return {}; }
+        std::vector<CacheRange> rows;
+        for (int i = 0; i < model.attention; ++i) {
+            if (cache_rank[i] != rank) { continue; }
+            layer_rows(i, positions, [&](std::size_t at, std::size_t bytes) {
+                if (bytes) { rows.push_back({at, at + bytes}); }
+            });
+        }
+        return cache_granules(std::move(rows), region.granule());
+    }
+
     std::uint64_t context_bytes(std::uint32_t positions) const {
         if (!growing || positions == 0) { return 0; }
         const auto tile =
             std::min<std::uint32_t>(options.max_context, (positions + 255) / 256 * 256);
-        const std::size_t granule = sequences.front().kv.region.granule();
-        std::uint64_t bytes       = 0;
-        for (int i = 0; i < model.attention; ++i) {
-            layer_rows(i, tile, [&](std::size_t at, std::size_t n) {
-                if (n) { bytes += ((at + n + granule - 1) / granule - at / granule) * granule; }
-            });
+        std::uint64_t bytes = 0;
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            for (const auto range : rank_cache_ranges(sequences.front(), r, tile)) {
+                bytes += range.end - range.begin;
+            }
         }
         return bytes;
     }
 
-    // What the start leaves for the growing caches: all of them, or where the sequences may share
-    // the room (share_context), one sequence's whole context.
-    std::uint64_t growable() const {
-        if (!options.share_context || options.sequences < 2) { return unbacked(); }
-        return std::min<std::uint64_t>(unbacked(), context_bytes(options.max_context));
-    }
-
     void count_backed() {
-        std::uint64_t bytes = kv_fixed;
-        if (pages) {
-            kv_backed.store(bytes, std::memory_order_relaxed);
-            return;
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            std::uint64_t bytes = r ? rank_kv_fixed[r] : kv_fixed;
+            if (!pages) {
+                for (const Sequence& s : sequences) { bytes += s.kv[r].region.mapped_bytes(); }
+            }
+            rank_kv_backed[r].store(bytes, std::memory_order_relaxed);
+            if (r == 0) { kv_backed.store(bytes, std::memory_order_relaxed); }
         }
-        for (const Sequence& s : sequences) { bytes += s.kv.region.mapped_bytes(); }
-        kv_backed.store(bytes, std::memory_order_relaxed);
     }
 
-    // Before a call that writes or reads positions of `s` below `end`: every layer's rows are
-    // backed up to the 256-position tile that holds `end`, the expert cache giving memory back when
-    // the device keeps less than its headroom beside them. Outside capture.
+    // Before a call, each owning rank maps its local planes and evicts only its own experts. The
+    // addresses are fixed for the lifetime of the program, including captured graphs.
     void back(Sequence& s, std::uint32_t end) {
         if (sealed_kv) { seal(s); }
         if (pages) {
@@ -993,54 +1264,102 @@ struct Core : Products {
         if (!growing) { return; }
         const auto positions =
             std::min<std::uint32_t>(options.max_context, (end + 255) / 256 * 256);
-        if (positions <= s.kv.backed) { return; }
-        std::size_t need = 0;
-        for (int i = 0; i < model.attention; ++i) {
-            layer_rows(i, positions, [&](std::size_t at, std::size_t bytes) {
-                need += s.kv.region.unmapped_bytes(at, bytes);
-            });
+        if (positions <= s.backed) { return; }
+        std::vector<std::vector<CacheRange>> added(device.size());
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            const auto want = rank_cache_ranges(s, r, positions);
+            const auto have = rank_cache_ranges(s, r, s.backed);
+            added[r] = cache_growth(want, have);
         }
-        const auto apply = [&] {
-            bool mapped = true;
-            for (int i = 0; i < model.attention && mapped; ++i) {
-                layer_rows(i, positions, [&](std::size_t at, std::size_t bytes) {
-                    mapped = mapped && s.kv.region.map(at, bytes, stream);
-                });
-            }
-            return mapped;
-        };
-        if (need) {
-            const vmm::GranuleExchange exchange(device.rank(0).device);
-            if (const std::size_t lack = loan_lack(need, launch_reserve())) {
-                delivery->make_room(lack);
-            }
-            while (!apply()) {
-                if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
-                    count_backed();
-                    throw DeviceMemoryExhausted(
-                        "Mistral 5: no device memory left to grow the attention caches to " +
-                        std::to_string(positions) + " positions");
+        // A graph executes the peers on the root's launch, so draining an ordinary peer stream
+        // alone cannot establish that its expert banks are no longer in use.
+        if (distributed_attention &&
+            std::ranges::any_of(added, [](const auto& a) { return !a.empty(); })) {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+        }
+        try {
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                auto& region = s.kv[r].region;
+                if (added[r].empty()) { continue; }
+                RankBinding bind(device, r);
+                auto& cache      = r ? *peers[r].delivery : *delivery;
+                const auto queue = r ? peers[r].stream : stream;
+                const auto missing = [&] {
+                    std::size_t bytes = 0;
+                    for (const auto range : added[r]) {
+                        bytes += region.unmapped_bytes(range.begin, range.end - range.begin);
+                    }
+                    return bytes;
+                };
+                const auto apply = [&] {
+                    for (const auto range : added[r]) {
+                        if (!region.map(range.begin, range.end - range.begin, queue)) {
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                const vmm::GranuleExchange exchange(device.rank(r).device);
+                if (const std::size_t lack = loan_lack(missing(), launch_reserve())) {
+                    // In a multi-rank run, any previous captured pass is drained above.
+                    cache.make_room(lack);
                 }
+                while (!apply()) {
+                    if (cache.make_room(std::max(missing(), std::size_t(64) << 20)) == 0) {
+                        throw DeviceMemoryExhausted("Mistral 5: rank " + std::to_string(r) +
+                                                    " cannot grow its attention caches to " +
+                                                    std::to_string(positions));
+                    }
+                }
+                // VMM zeroing is outside graph capture. The root's graph launch is on another
+                // stream, so complete newly mapped peer rows before it can read them.
+                if (r) { CUDA_CHECK(ninfer::wait_for_stream(queue)); }
             }
+        } catch (...) {
+            // Roll back only granules added in this attempt, on every rank, including ranks that
+            // completed before the failure. Preserve the previous prefix and stable addresses.
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                if (added[r].empty()) { continue; }
+                try {
+                    RankBinding bind(device, r);
+                    const auto queue = r ? peers[r].stream : stream;
+                    if (ninfer::wait_for_stream(queue) != cudaSuccess) { continue; }
+                    const vmm::GranuleExchange exchange(device.rank(r).device);
+                    for (const auto range : added[r]) {
+                        s.kv[r].region.unmap(range.begin, range.end - range.begin);
+                    }
+                    (r ? *peers[r].delivery : *delivery).grow_cache();
+                } catch (...) {} // retain the original error
+            }
+            count_backed();
+            throw;
         }
-        s.kv.backed = positions;
+        s.backed = positions;
         count_backed();
     }
 
-    // A reset sequence's rows go back to the device, and the expert cache takes what is free beyond
-    // its headroom.
     void release(Sequence& s) {
         if (pages) {
             trim_pages(std::uint32_t(&s - sequences.data()), 0);
             return;
         }
-        if (!growing || !s.kv.backed) { return; }
+        if (!growing) { return; }
+        if (std::ranges::none_of(s.kv, [](const Caches& kv) { return kv.region.mapped_bytes(); })) {
+            s.backed = 0;
+            return;
+        }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        const vmm::GranuleExchange exchange(device.rank(0).device);
-        s.kv.region.unmap(0, s.kv.bytes);
-        s.kv.backed = 0;
+        for (std::size_t r = 0; r < device.size(); ++r) {
+            auto& kv = s.kv[r];
+            if (!kv.region || !kv.region.mapped_bytes()) { continue; }
+            RankBinding bind(device, r);
+            if (r) { CUDA_CHECK(ninfer::wait_for_stream(peers[r].stream)); }
+            const vmm::GranuleExchange exchange(device.rank(r).device);
+            kv.region.unmap(0, kv.region.bytes());
+            (r ? *peers[r].delivery : *delivery).grow_cache();
+        }
+        s.backed = 0;
         count_backed();
-        delivery->grow_cache();
     }
 
     // The pages of sequence `slot` past `tokens` (never past its position) go back to the pool once
@@ -1110,7 +1429,8 @@ struct Core : Products {
             for (std::size_t r = 0; r < device.size(); ++r) {
                 const std::uint64_t peer = own(r);
                 // Rank 0 keeps an eighth of its memory for the prompt's spans and workspace.
-                const std::uint64_t keep = r ? peer : peer + free[0] / 8;
+                const std::uint64_t keep =
+                    (r ? peer : peer + free[0] / 8) + (distributed_attention ? unbacked(r) : 0);
                 room[r] = options.expert_cache_bytes ? double(*options.expert_cache_bytes)
                           : free[r] > keep           ? double(free[r] - keep)
                                                      : 0.0;
@@ -1739,12 +2059,30 @@ struct Core : Products {
     // after them.
     void mixer(const Layer& l, Parts parts, const B* x, B* y, B* tmp, int n, const int* at,
                int limit) {
+        if (l.q.rank) {
+            Holder& h = holders.at(std::size_t(l.q.rank));
+            on_holder(
+                l.q.rank, x, y, n, hidden,
+                [&](B* rows, B* middle) {
+                    mixer_local(l, parts, rows, middle, static_cast<B*>(h.attention_scratch.p), n,
+                                l.kind == '*' ? static_cast<const int*>(h.positions.p) : nullptr,
+                                limit, h.attention_scores, h.attention_top);
+                    return middle;
+                },
+                l.kind == '*' ? at : nullptr, l.kind == '*' ? parts.size() : 0);
+        } else {
+            mixer_local(l, parts, x, y, tmp, n, at, limit, scores, top);
+        }
+    }
+
+    void mixer_local(const Layer& l, Parts parts, const B* x, B* y, B* tmp, int n, const int* at,
+                     int limit, const DeviceBuffer& local_scores, const DeviceBuffer& local_top) {
         // Each sequence's rows advance its own state. One sequence's are the call's n, which may be
         // a chunk of its part.
         const auto each = [&](auto&& advance) {
             if (parts.size() == 1) { return advance(parts.front(), 0, n, at); }
             for (std::size_t i = 0; i < parts.size(); ++i) {
-                advance(parts[i], parts[i].first, parts[i].n, at + i);
+                advance(parts[i], parts[i].first, parts[i].n, at ? at + i : nullptr);
             }
         };
         std::array<kernels::Projection, kernels::projection_parts> matrices;
@@ -1770,11 +2108,13 @@ struct Core : Products {
             read_ahead({{l.out, hidden, gdp_out}, {l.up, width}, {l.down, hidden, width}});
             each([&](const Part& part, int row, int m, const int*) {
                 auto* state = reinterpret_cast<float*>(
-                    static_cast<std::byte*>(part.sequence->recurrence.p) + l.state * state_stride);
+                    static_cast<std::byte*>(part.sequence->recurrence.rank[state_rank[l.state]].p) +
+                    state_offset[l.state]);
                 auto* conv = reinterpret_cast<B*>(state + kernels::state_values<G>);
                 kernels::Trail kept;
-                if (part.trail.p) {
-                    kept = {part.trail.p + l.state * state_stride, part.trail.stride};
+                if (part.trail.active) {
+                    kept = rank_trail(part.trail, state_rank[l.state]);
+                    kept.p += state_offset[l.state];
                 }
                 const kernels::Delta rows{
                     d.q + row * gdp_q,     d.k + row * gdp_k,       d.v + row * gdp_v,
@@ -1807,8 +2147,8 @@ struct Core : Products {
             linear(l.idx_q, y, a.idx_q, index_q, hidden, n);
         }
         a.out    = tmp;
-        a.scores = static_cast<unsigned*>(scores.p);
-        a.top    = static_cast<int*>(top.p);
+        a.scores = static_cast<unsigned*>(local_scores.p);
+        a.top    = static_cast<int*>(local_top.p);
         tmp += attention_width * n;
         // The partial results of a few tokens; a wide call leaves none.
         auto* results =
@@ -2097,23 +2437,52 @@ struct Core : Products {
     // `out`. The words that the first device keeps for a span, and --fast-prefill's integer
     // products, stay out of it.
     template <class Multiply>
-    void on_holder(int rank, const B* x, B* out, int n, int values, Multiply&& multiply) {
+    void on_holder(int rank, const B* x, B* out, int n, int values, Multiply&& multiply,
+                   const int* at = nullptr, std::size_t positions_count = 0) {
         Holder& holder         = holders.at(std::size_t(rank));
         const std::size_t slot = std::exchange(holder.slot, 1 - holder.slot);
         const std::size_t in   = std::size_t(n) * hidden * sizeof(B),
                           back = std::size_t(n) * values * sizeof(B);
-        holder.down->send(x, in, slot, stream);
+        // The entire exchange is ordered root -> holder -> root, including in CUDA graphs.
+        // Its caller never reuses either side's activation buffers before the round trip joins.
+        const auto root_stream = stream;
+        const auto peer_stream = holder.products->stream;
+        // In the normal bidirectional case both transfers are issued on rank 0's stream.
+        // CUDA's ordinary peer mapping does not grant remote access to a cuMemMap loan.
+        // Where only the peer can access rank 0, stage *locally* in cudaMalloc memory, never
+        // through host RAM; both copies still participate in the ordered round trip.
+        const bool bridge_input = prompt_scratch && holder.down->transport() == LinkTransport::PeerRead;
+        const bool bridge_output = prompt_scratch && values == hidden &&
+                                   holder.up->transport() == LinkTransport::PeerWrite;
+        const void* input = x;
+        void* output = out;
+        if (bridge_input) {
+            if (in > holder_bridge.bytes) { throw std::logic_error("Mistral 5: holder bridge input"); }
+            CUDA_CHECK(cudaMemcpyAsync(holder_bridge.p, x, in, cudaMemcpyDeviceToDevice, root_stream));
+            input = holder_bridge.p;
+        }
+        if (bridge_output) {
+            if (back > holder_bridge.bytes) { throw std::logic_error("Mistral 5: holder bridge output"); }
+            output = holder_bridge.p;
+        }
+        holder.down->ordered_transfer(input, holder.rows.p, in, slot, root_stream, peer_stream);
+        if (at) {
+            holder.positions_link->ordered_transfer(at, holder.positions.p,
+                                                    positions_count * sizeof(int), slot,
+                                                    root_stream, peer_stream);
+        }
         {
             RankBinding bind(device, std::size_t(rank));
 
             struct Turn {
                 Core& core;
                 Holder& holder;
-                const bool keeps, integers;
+                const bool keeps, integers, ahead;
 
                 Turn(Core& c, Holder& h)
                     : core(c), holder(h), keeps(std::exchange(c.keeps_decoded, false)),
-                      integers(std::exchange(c.integer_layers, false)) {
+                      integers(std::exchange(c.integer_layers, false)),
+                      ahead(std::exchange(c.reads_ahead, false)) {
                     std::swap(static_cast<Products&>(core), *holder.products);
                 }
 
@@ -2121,15 +2490,25 @@ struct Core : Products {
                     std::swap(static_cast<Products&>(core), *holder.products);
                     core.keeps_decoded  = keeps;
                     core.integer_layers = integers;
+                    core.reads_ahead    = ahead;
                 }
             } turn(*this, holder);
 
             auto* rows = static_cast<B*>(holder.rows.p);
-            holder.down->recv(rows, in, slot, stream);
             const B* result = multiply(rows, static_cast<B*>(holder.middle.p));
-            holder.up->send(result, back, slot, stream);
+            holder.up->ordered_transfer(result, output, back, slot, stream, root_stream);
         }
-        holder.up->recv(out, back, slot, stream);
+        if (bridge_output) {
+            CUDA_CHECK(cudaMemcpyAsync(out, output, back, cudaMemcpyDeviceToDevice, root_stream));
+        }
+    }
+
+    std::size_t index_score_bytes() const {
+        return index_rows * std::size_t(kernels::index_stride(options.max_context)) * sizeof(unsigned);
+    }
+
+    std::size_t index_top_bytes() const {
+        return std::size_t(options.prefill_chunk) * index_top * sizeof(int);
     }
 
     // What each device needs for the matrices it holds, before the experts' caches take the rest.
@@ -2139,10 +2518,28 @@ struct Core : Products {
         for (std::size_t r = 1; r < device.size(); ++r) {
             std::int64_t coded = 0;
             std::size_t middle = 0, back = 0;
+            bool attention = false, gdp = false;
             const auto count = [&](const Matrix& w, std::int64_t words) {
                 if (w.encoded()) { coded = std::max(coded, words); }
             };
             const auto layer = [&](const Layer& l) {
+                if (l.kind == '*' && l.q.rank == int(r)) {
+                    attention = true;
+                    for (const Matrix* w :
+                         {&l.q, &l.k, &l.v, &l.out, &l.idx_q, &l.idx_k, &l.idx_w}) {
+                        count(*w, w->values);
+                    }
+                    middle = std::max(middle, n * hidden);
+                    back   = std::max(back, n * hidden);
+                }
+                if (l.kind == 'M' && l.q.rank == int(r)) {
+                    gdp = true;
+                    for (const Matrix* w : {&l.q, &l.k, &l.v, &l.beta, &l.decay, &l.gate, &l.out}) {
+                        count(*w, w->values);
+                    }
+                    middle = std::max(middle, n * hidden);
+                    back   = std::max(back, n * hidden);
+                }
                 if (!l.up || l.up.rank != int(r)) { return; }
                 count(l.up, l.up.values);
                 count(l.down, l.down.values);
@@ -2160,10 +2557,17 @@ struct Core : Products {
             holders.resize(device.size());
             Holder& holder       = holders[r];
             const std::size_t in = std::max<std::size_t>(n, Executor::kMaxLogitRows) * hidden;
-            holder.down          = std::make_unique<StageLink>(
-                device, 0, r, StageLinkOptions{.slot_bytes = in * sizeof(B)});
+            const bool distributed = distributed_attention || distributed_recurrence;
+            const bool host = distributed && options.tensor_transport == TensorParallelTransport::Host;
+            const bool direct = distributed && !host;
+            const bool pull = options.tensor_transport == TensorParallelTransport::PeerRead;
+            const bool root_pull = options.tensor_transport != TensorParallelTransport::PeerWrite;
+            holder.down = std::make_unique<StageLink>(
+                device, 0, r, StageLinkOptions{.slot_bytes = in * sizeof(B), .force_staged = host,
+                    .prefer_peer = direct, .prefer_peer_read = pull});
             holder.up = std::make_unique<StageLink>(
-                device, r, 0, StageLinkOptions{.slot_bytes = back * sizeof(B)});
+                device, r, 0, StageLinkOptions{.slot_bytes = back * sizeof(B), .force_staged = host,
+                    .prefer_peer = direct, .prefer_peer_read = root_pull});
             RankBinding bind(device, r);
             Products& p        = holder.products.emplace(device.rank(r).stream, device.rank(r));
             p.handle_workspace = DeviceBuffer(8U << 20);
@@ -2176,6 +2580,33 @@ struct Core : Products {
             }
             holder.rows   = DeviceBuffer(in * sizeof(B));
             holder.middle = DeviceBuffer(middle * sizeof(B));
+            std::size_t mixer_bytes = 0;
+            if (attention) {
+                holder.positions_link = std::make_unique<StageLink>(
+                    device, 0, r,
+                    StageLinkOptions{.slot_bytes = kernels::projection_tokens * sizeof(int),
+                                     .force_staged = host, .prefer_peer = direct,
+                                     .prefer_peer_read = pull});
+                holder.positions = DeviceBuffer(kernels::projection_tokens * sizeof(int));
+                // q, k, v, index k/weights/q, attention output (each padded to 16 B words)
+                // plus the split-softmax partials for the largest narrow call.
+                const auto projected =
+                    n * (2 * attention_width + 512 + 128 + G::index_heads + index_q);
+                const auto partials = std::min(n, std::size_t(kernels::piece_tokens)) *
+                                      kernels::attention_parts<G> * sizeof(float);
+                mixer_bytes = (projected + 7 * 16) * sizeof(B) + 16 + partials;
+                if (index_rows) {
+                    holder.attention_scores = DeviceBuffer(index_score_bytes());
+                    holder.attention_top    = DeviceBuffer(index_top_bytes());
+                }
+            }
+            if (gdp) {
+                // All q/k/v/decay/gate projections, output and the span scan workspace.
+                const auto projected = n * (gdp_q + gdp_k + gdp_v + gdp_beta + heads + 2 * gdp_out);
+                mixer_bytes = std::max(mixer_bytes, (projected + 6 * 16) * sizeof(B) +
+                                                        kernels::span_workspace_bytes<G>(int(n)));
+            }
+            if (mixer_bytes) { holder.attention_scratch = DeviceBuffer(mixer_bytes); }
         }
     }
 
@@ -2184,8 +2615,10 @@ struct Core : Products {
         if (rank >= holders.size() || !holders[rank].products) { return 0; }
         const Holder& h   = holders[rank];
         const Products& p = *h.products;
-        return h.rows.bytes + h.middle.bytes + p.handle_workspace.bytes + p.products32.bytes +
-               p.words.bytes + (p.block_space ? p.block_space->capacity() : 0);
+        return branch.local_bytes(rank) + h.rows.bytes + h.middle.bytes + h.positions.bytes +
+               h.attention_scratch.bytes + h.attention_scores.bytes + h.attention_top.bytes +
+               p.handle_workspace.bytes + p.products32.bytes + p.words.bytes +
+               (p.block_space ? p.block_space->capacity() : 0);
     }
 
     // The routed experts after route(): `sum` takes their latent sum.
@@ -2585,11 +3018,12 @@ struct Core : Products {
             if (model.mtp) {
                 for (const Part& part : parts) {
                     const int count = parts.size() == 1 ? m : part.n;
-                    if (part.trail.p && count > 1) {
-                        CUDA_CHECK(cudaMemcpy2DAsync(part.trail.p + model.recurrent * state_stride,
-                                                     part.trail.stride, x + part.first * hidden,
-                                                     hidden * sizeof(B), hidden * sizeof(B),
-                                                     count - 1, cudaMemcpyDeviceToDevice, stream));
+                    if (part.trail.active && count > 1) {
+                        const auto trail = rank_trail(part.trail, 0);
+                        CUDA_CHECK(cudaMemcpy2DAsync(trail.p + last_hidden_offset, trail.stride,
+                                                     x + part.first * hidden, hidden * sizeof(B),
+                                                     hidden * sizeof(B), count - 1,
+                                                     cudaMemcpyDeviceToDevice, stream));
                     }
                 }
                 advance_draft(parts, ids + row, at + row / chunk, x, tmp, m, image);
@@ -2629,6 +3063,39 @@ struct Core : Products {
                        })->compress;
             }
             linear(*one, x, x + n * hidden, latent, hidden, n);
+            if (distributed_attention) {
+                const int from = std::min(int(options.max_context) - 1, index_top);
+                auto& seq      = sequences.front();
+                back(seq, from + 1);
+                CUDA_CHECK(cudaMemsetAsync(x, 0, hidden * sizeof(B), stream));
+                CUDA_CHECK(cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice,
+                                           stream));
+                for (std::size_t r = 1; r < holders.size(); ++r) {
+                    const auto found = std::ranges::find_if(model.layers, [&](const Layer& l) {
+                        return l.kind == '*' && l.q.rank == int(r);
+                    });
+                    if (found != model.layers.end()) {
+                        mixer(*found, std::array{Part{&seq, 0, 1, {}}}, x, x + hidden, nullptr, 1,
+                              static_cast<const int*>(position.p), from + 1);
+                    }
+                }
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+            }
+            if (distributed_recurrence) {
+                auto& seq = sequences.front();
+                zero_state(seq.recurrence);
+                CUDA_CHECK(cudaMemsetAsync(x, 0, hidden * sizeof(B), stream));
+                for (std::size_t r = 1; r < holders.size(); ++r) {
+                    const auto found = std::ranges::find_if(model.layers, [&](const Layer& l) {
+                        return l.kind == 'M' && l.q.rank == int(r);
+                    });
+                    if (found != model.layers.end()) {
+                        mixer(*found, std::array{Part{&seq, 0, 1, {}}}, x, x + hidden, nullptr, 1,
+                              nullptr, 1);
+                    }
+                }
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+            }
             // And on the devices that multiply for this one (on_holder()).
             for (std::size_t r = 1; r < holders.size(); ++r) {
                 const auto held = std::ranges::find_if(
@@ -2641,14 +3108,18 @@ struct Core : Products {
     }
 
     // A captured call binds the same intermediate rows that verify() assigns at replay.
-    kernels::Trail trail_at(std::size_t offset) {
-        return {static_cast<std::byte*>(verification_trail.p) + offset, recurrent_bytes()};
+    TrailRef trail_at(std::size_t offset) { return {offset / recurrent_bytes(), true}; }
+
+    kernels::Trail rank_trail(TrailRef trail, std::size_t r) const {
+        if (!trail.active) { return {}; }
+        const auto stride = rank_state_bytes[r];
+        return {static_cast<std::byte*>(verification_trail.rank[r].p) + trail.row * stride, stride};
     }
 
     // The trail a verification of `slot` writes.
-    kernels::Trail trail(std::uint32_t slot) {
+    TrailRef trail(std::uint32_t slot) {
         auto& s = sequences.at(slot);
-        if (!verification_trail.p || s.proposed == 1) { return {}; }
+        if (!verification_trail.bytes || s.proposed == 1) { return {}; }
         return trail_at(s.trail_offset);
     }
 
@@ -2727,7 +3198,7 @@ struct Core : Products {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.data()) +
                                                       std::size_t(n) * span_row);
             }
-            run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
+            run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : TrailRef{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
             span_rows      = nullptr;
             prompt_scratch = nullptr;
@@ -2735,6 +3206,38 @@ struct Core : Products {
         give_back(borrowed);
         sealed_by(seq, seq.position, std::uint32_t(n));
         seq.position += std::uint32_t(input.size());
+    }
+
+    // Validate an entire batch before a single sequence's proposal metadata or history is
+    // changed. A duplicate slot would otherwise share its trail rows with itself and a bad
+    // width could run the earlier slots before it is discovered.
+    void prepare_batch(Indices slots, Tokens input, Indices widths) {
+        if (slots.size() != widths.size() || input.size() > Executor::kMaxLogitRows ||
+            std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
+            throw std::invalid_argument("Invalid Mistral 5 batch shape or tokens");
+        }
+        std::vector<bool> seen(sequences.size(), false);
+        std::size_t rows = 0;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto slot = slots[i];
+            if (slot >= sequences.size() || seen[slot] || !widths[i] ||
+                widths[i] > input.size() - rows ||
+                widths[i] > options.max_context - sequences[slot].position ||
+                sequences[slot].proposed) {
+                throw std::invalid_argument("Invalid Mistral 5 batch slot, width or pending round");
+            }
+            seen[slot] = true;
+            rows += widths[i];
+        }
+        if (rows != input.size()) { throw std::invalid_argument("Invalid Mistral 5 batch rows"); }
+        // Check all capacities before starting the first group. A failure may retain a
+        // successfully backed slot, but no sequence's logical state has advanced.
+        if (distributed_attention) {
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                auto& seq = sequences[slots[i]];
+                back(seq, seq.position + widths[i]);
+            }
+        }
     }
 
     // A few tokens of each of several sequences, all with their logits, in calls of up to
@@ -2753,8 +3256,7 @@ struct Core : Products {
                     break;
                 }
                 at[count]      = int(s.position);
-                parts[count++] = {&s, n, int(widths[i]),
-                                  verifies ? trail(slots[i]) : kernels::Trail{}};
+                parts[count++] = {&s, n, int(widths[i]), verifies ? trail(slots[i]) : TrailRef{}};
                 n += int(widths[i]);
                 limit = std::max(limit, int(s.position + widths[i]));
             }
@@ -2817,22 +3319,42 @@ struct Core : Products {
                                    cudaMemcpyDeviceToDevice, stream));
     }
 
+    void validate_image(std::uint32_t at, std::span<std::byte* const> host_pages,
+                        std::size_t page_bytes, std::size_t first_page = 0) const {
+        if (at > options.max_context || !page_bytes) {
+            throw std::invalid_argument("Invalid Mistral 5 context image position or page size");
+        }
+        const auto bytes = recurrent_bytes() + position_bytes() * at + edge_bytes();
+        const auto count = bytes / page_bytes + (bytes % page_bytes != 0);
+        if (count > host_pages.size() || first_page > count) {
+            throw std::invalid_argument("Truncated Mistral 5 context image");
+        }
+        for (std::size_t i = first_page; i < count; ++i) {
+            if (!host_pages[i]) { throw std::invalid_argument("Null Mistral 5 context image page"); }
+        }
+    }
+
     // Copies a sequence's image between the device and the host pages from page `first_page` on.
     void image(Sequence& seq, std::uint32_t at, bool saved, std::span<std::byte* const> pages,
                std::size_t page_bytes, bool load, std::size_t first_page = 0) {
+        validate_image(at, pages, page_bytes, first_page);
         std::size_t off = 0;
-        auto transfer   = [&](void* p, std::size_t bytes) {
+        if (distributed_attention || distributed_recurrence) {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+        }
+        auto transfer = [&](void* p, std::size_t bytes, std::size_t rank = 0) {
+            std::optional<RankBinding> bind;
+            if (rank) { bind.emplace(device, rank); }
+            const auto queue = rank ? peers[rank].stream : stream;
             auto* data = static_cast<std::byte*>(p);
             while (bytes) {
                 if (!page_bytes || off / page_bytes >= pages.size()) {
                     throw std::invalid_argument("Truncated Mistral 5 context image");
                 }
-                std::byte* host = pages[off / page_bytes] + off % page_bytes;
-                const auto n    = std::min(bytes, page_bytes - off % page_bytes);
-                if (off / page_bytes < first_page) {
-                    // held already
-                } else {
-                    copy_image_run(data, host, n, !load, stream);
+                const auto n = std::min(bytes, page_bytes - off % page_bytes);
+                if (off / page_bytes >= first_page) {
+                    auto* host = pages[off / page_bytes] + off % page_bytes;
+                    copy_image_run(data, host, n, !load, queue);
                 }
                 off += n;
                 data += n;
@@ -2847,21 +3369,53 @@ struct Core : Products {
             for (int i = 0; i < model.attention; ++i) {
                 auto* base = static_cast<std::byte*>(layer_cache(seq, i));
                 each_plane(i, [&](std::size_t plane, std::size_t row) {
-                    transfer(base + plane + begin * row, count * row);
+                    transfer(base + plane + begin * row, count * row, cache_rank[i]);
                 });
             }
         };
-        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
-            rows(begin, kImageBlockTokens);
-        }
-        rows(whole, at - whole);
-        if (sealed_kv) {
-            auto* edges = static_cast<std::byte*>((saved ? seq.checkpoint_edges : seq.edges).p);
-            for (int i = 0; i < model.attention; ++i) {
-                if (form(i) == KvForm::Index) { transfer(edges + edge_slot * i, edge_slot); }
+        const auto drain_peers = [&] {
+            for (std::size_t r = 1; r < device.size(); ++r) {
+                if (!rank_row_bytes[r] && !rank_state_bytes[r]) { continue; }
+                RankBinding bind(device, r);
+                CUDA_CHECK(ninfer::wait_for_stream(peers[r].stream));
             }
+        };
+        try {
+            for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+                rows(begin, kImageBlockTokens);
+            }
+            rows(whole, at - whole);
+            if (sealed_kv) {
+                auto* edges = static_cast<std::byte*>((saved ? seq.checkpoint_edges : seq.edges).p);
+                for (int i = 0; i < model.attention; ++i) {
+                    if (form(i) == KvForm::Index) { transfer(edges + edge_slot * i, edge_slot); }
+                }
+            }
+            auto& recurrent = saved ? seq.checkpoint : seq.recurrence;
+            if (!distributed_recurrence) {
+                transfer(recurrent.rank[0].p, recurrent.bytes);
+            } else {
+                for (int i = 0; i < model.recurrent; ++i) {
+                    const auto r = state_rank[i];
+                    auto* base   = static_cast<std::byte*>(recurrent.rank[r].p);
+                    transfer(base + state_offset[i], state_stride, r);
+                }
+                if (model.mtp) {
+                    transfer(static_cast<std::byte*>(recurrent.rank[0].p) + last_hidden_offset,
+                             hidden * sizeof(B));
+                }
+            }
+            if (distributed_attention || distributed_recurrence) { drain_peers(); }
+        } catch (...) {
+            // The caller may reclaim its host image as soon as the error is thrown.
+            (void)ninfer::wait_for_stream(stream);
+            if (distributed_attention || distributed_recurrence) {
+                try {
+                    drain_peers();
+                } catch (...) {}
+            }
+            throw;
         }
-        transfer(saved ? seq.checkpoint.p : seq.recurrence.p, seq.recurrence.bytes);
     }
 };
 
@@ -2924,7 +3478,7 @@ std::uint64_t Executor::context_bytes(std::uint32_t positions) const {
 }
 
 std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
-    return (*impl_)([&](auto& p) { return p.sequences.at(sequence).kv.backed; });
+    return (*impl_)([&](auto& p) { return p.sequences.at(sequence).backed; });
 }
 
 Memory Executor::rank_memory(std::size_t rank) const {
@@ -2932,10 +3486,15 @@ Memory Executor::rank_memory(std::size_t rank) const {
         Memory out;
         if (rank == 0) {
             out = p.memory;
+            out.kv_grows = p.growing && p.rank_row_bytes[0] != 0;
             out.kv_backed_bytes = p.kv_backed.load(std::memory_order_relaxed);
             if (p.delivery) { out.experts = p.delivery->memory(); }
         } else {
             const auto& peer = p.peers.at(rank);
+            out.kv_bytes        = p.rank_kv_bytes[rank];
+            out.kv_backed_bytes = p.rank_kv_backed[rank].load(std::memory_order_relaxed);
+            out.kv_grows        = p.growing && p.rank_row_bytes[rank] != 0;
+            out.trail_bytes     = p.verification_trail.local_bytes(rank);
             out.workspace_bytes = peer.local.bytes + peer.intermediate.bytes +
                                   peer.workspace.bytes + p.holder_bytes(rank);
             if (peer.delivery) { out.experts = peer.delivery->memory(); }
@@ -2951,6 +3510,10 @@ Memory Executor::memory() const {
         for (std::size_t r = 1; r < p.peers.size(); ++r) {
             const auto peer = rank_memory(r);
             out.workspace_bytes += peer.workspace_bytes;
+            out.kv_bytes += peer.kv_bytes;
+            out.kv_backed_bytes += peer.kv_backed_bytes;
+            out.trail_bytes += peer.trail_bytes;
+            out.kv_grows = out.kv_grows || peer.kv_grows;
             const auto& m = peer.experts;
             out.experts.cache_bytes += m.cache_bytes;
             out.experts.bank_bytes += m.bank_bytes;
@@ -3017,6 +3580,19 @@ std::string Executor::expert_cpu_description() const {
         [](auto& p) { return p.delivery ? p.delivery->cpu_description() : std::string{}; });
 }
 
+std::pair<LinkTransport, LinkTransport> Executor::expert_transport(std::size_t rank) const {
+    return (*impl_)([rank](auto& p) {
+        if (!p.exchange) { throw std::logic_error("Mistral 5: no expert exchange"); }
+        return std::pair{p.exchange->input_transport(rank), p.exchange->output_transport(rank)};
+    });
+}
+
+std::size_t Executor::expert_exchange_staging_bytes() const {
+    return (*impl_)([](auto& p) {
+        return p.exchange ? p.exchange->pinned_staging_bytes() : std::size_t(0);
+    });
+}
+
 void Executor::warm_up() {
     (*impl_)([&](auto& p) {
         using Run = std::remove_reference_t<decltype(p)>;
@@ -3044,8 +3620,8 @@ void Executor::warm_up() {
                     if (steered && !options().lora) { break; }
                     seq.steered = steered;
                     for (std::uint32_t n = 1; n <= most; ++n) {
-                        const typename Run::Part part{&seq, 0, int(n),
-                                                      n == 1 ? kernels::Trail{} : p.trail_at(0)};
+                        const typename Run::Part part{
+                            &seq, 0, int(n), n == 1 ? typename Run::TrailRef{} : p.trail_at(0)};
                         (steered ? g.steered : g.plain).push_back(record([&] {
                             p.run(typename Run::Parts(&part, 1), int(n), limit, int(n), 0);
                         }));
@@ -3064,9 +3640,9 @@ void Executor::warm_up() {
                     if (verify && options().trail_rows < 2) { continue; }
                     // One rejected draft per sequence needs two distinct rollback rows.
                     const std::array<typename Run::Part, 2> parts{{
-                        {&seq, 0, width, verify ? p.trail_at(0) : kernels::Trail{}},
-                        {&peer, width, width, verify ? p.trail_at(seq.recurrence.bytes)
-                                                    : kernels::Trail{}},
+                        {&seq, 0, width, verify ? p.trail_at(0) : typename Run::TrailRef{}},
+                        {&peer, width, width,
+                         verify ? p.trail_at(seq.recurrence.bytes) : typename Run::TrailRef{}},
                     }};
                     (verify ? g.pair_verify : g.pair_decode) = record([&] {
                         p.run(parts, 2 * width, limit, 2 * width, 0);
@@ -3145,6 +3721,8 @@ void Executor::reset(std::uint32_t slot, bool keep_pages) {
         auto& s = p.sequences.at(slot);
         if (!keep_pages) { p.release(s); }
         s.position = 0;
+        s.proposed = 0;
+        s.trail_offset = 0;
         s.sealed   = 0;
         s.items.clear();
         s.payloads.clear();
@@ -3152,7 +3730,7 @@ void Executor::reset(std::uint32_t slot, bool keep_pages) {
         p.image_floors.lower(slot, 0);
         s.held_at.reset();
         s.hold_wanted.reset();
-        CUDA_CHECK(cudaMemsetAsync(s.recurrence.p, 0, s.recurrence.bytes, p.stream));
+        p.zero_state(s.recurrence);
     });
 }
 
@@ -3192,7 +3770,12 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
 void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
     (*impl_)([&](auto& p) {
         p.prompting = true;
-        p.prompt(slot, input, rows);
+        try {
+            p.prompt(slot, input, rows);
+        } catch (...) {
+            p.prompting = false;
+            throw;
+        }
         p.prompting = false;
     });
 }
@@ -3209,6 +3792,20 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
     (*impl_)([&](auto& p) {
         auto& s       = p.sequences.at(slot);
         const auto at = s.position;
+        std::size_t total = 0;
+        if (s.proposed || lengths.size() > kMaxLogitRows ||
+            std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
+            throw std::invalid_argument("Invalid Mistral 5 branches");
+        }
+        for (const auto width : lengths) {
+            if (!width || width > p.options.max_context - at || width > input.size() - total) {
+                throw std::invalid_argument("Invalid Mistral 5 branch length");
+            }
+            total += width;
+        }
+        if (total != input.size()) {
+            throw std::invalid_argument("Invalid Mistral 5 branch token count");
+        }
         p.copy(s.recurrence, p.branch);
         // A sealed cache's kept pages, and its edge store, which each branch finds as it was.
         if (p.sealed_kv) {
@@ -3216,14 +3813,23 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
             p.copy(s.edges, p.branch_edges, s.edges.bytes);
         }
         const auto sealed = s.sealed;
-        std::uint32_t row = 0;
-        for (auto n : lengths) {
-            p.prompt(slot, input.first(n), 1, row++);
+        const auto restore = [&] {
             p.copy(p.branch, s.recurrence);
             if (p.sealed_kv) { p.copy(p.branch_edges, s.edges, s.edges.bytes); }
             s.position = at;
             s.sealed   = sealed;
-            input      = input.subspan(n);
+        };
+        std::uint32_t row = 0;
+        try {
+            for (auto n : lengths) {
+                p.prompt(slot, input.first(n), 1, row++);
+                restore();
+                input = input.subspan(n);
+            }
+        } catch (...) {
+            // Recover the common prefix even if a later branch could not grow its cache.
+            try { restore(); } catch (...) {}
+            throw;
         }
     });
 }
@@ -3238,9 +3844,14 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
     (*impl_)([&](auto& p) {
         std::uint32_t row = 0;
         p.prompting       = true;
-        for (const auto& piece : pieces) {
-            p.prompt(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
-            row += piece.logits;
+        try {
+            for (const auto& piece : pieces) {
+                p.prompt(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
+                row += piece.logits;
+            }
+        } catch (...) {
+            p.prompting = false;
+            throw;
         }
         p.prompting = false;
     });
@@ -3248,7 +3859,9 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
 
 void Executor::decode(Indices slots, Tokens input) {
     (*impl_)([&](auto& p) {
-        p.together(slots, input, std::vector<std::uint32_t>(slots.size(), 1), false);
+        const std::vector<std::uint32_t> widths(slots.size(), 1);
+        p.prepare_batch(slots, input, widths);
+        p.together(slots, input, widths, false);
     });
 }
 
@@ -3274,12 +3887,21 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
 
 void Executor::verify(Indices slots, Tokens input, Indices widths) {
     (*impl_)([&](auto& p) {
+        if (slots.size() != widths.size() ||
+            std::ranges::any_of(p.sequences, [](const auto& s) { return s.proposed != 0; })) {
+            throw std::invalid_argument("Mistral 5: invalid verification shape or uncommitted round");
+        }
         std::size_t rows = 0;
-        for (std::size_t i = 0; i < slots.size(); ++i) {
-            auto& s = p.sequences.at(slots[i]);
-            if (!widths[i] || widths[i] - 1 > p.options.trail_rows - rows) {
+        for (const auto width : widths) {
+            if (!width || width - 1 > p.options.trail_rows - rows) {
                 throw std::logic_error("Mistral 5 verification exceeds the round capacity");
             }
+            rows += width - 1;
+        }
+        p.prepare_batch(slots, input, widths);
+        rows = 0;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            auto& s        = p.sequences.at(slots[i]);
             s.proposed     = widths[i];
             s.trail_offset = rows * s.recurrence.bytes;
             rows += widths[i] - 1;
@@ -3290,6 +3912,19 @@ void Executor::verify(Indices slots, Tokens input, Indices widths) {
 
 void Executor::commit(Indices slots, Indices kept) {
     (*impl_)([&](auto& p) {
+        if (slots.size() != kept.size()) {
+            throw std::invalid_argument("Mistral 5: mismatched commit shape");
+        }
+        std::vector<bool> seen(p.sequences.size(), false);
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            const auto slot = slots[i];
+            if (slot >= p.sequences.size() || seen[slot] || !kept[i] ||
+                kept[i] > p.sequences[slot].proposed ||
+                p.sequences[slot].proposed > p.sequences[slot].position) {
+                throw std::invalid_argument("Mistral 5: invalid accepted verification width");
+            }
+            seen[slot] = true;
+        }
         for (std::size_t i = 0; i < slots.size(); ++i) {
             auto& s                  = p.sequences.at(slots[i]);
             const auto width         = s.proposed;
@@ -3314,6 +3949,7 @@ void Executor::commit(Indices slots, Indices kept) {
             }
             if (inside && !midround) { p.keep(s); }
             s.proposed = 0;
+            s.trail_offset = 0;
         }
     });
 }
@@ -3323,7 +3959,7 @@ void Executor::hold(std::uint32_t slot, std::uint32_t at) {
         auto& s = p.sequences.at(slot);
         s.held_at.reset();
         s.hold_wanted.reset();
-        if (!s.held.p) { return; }
+        if (!s.held.bytes) { return; }
         if (!s.proposed) {
             if (at == s.position) { p.keep(s); }
         } else if (at > s.position - s.proposed && at <= s.position) {
@@ -3346,6 +3982,8 @@ bool Executor::rewind(std::uint32_t slot, std::uint32_t n) {
         }
         s.position = *s.held_at;
         s.proposed = 0;
+        s.trail_offset = 0;
+        s.hold_wanted.reset();
         return true;
     });
 }
@@ -3355,8 +3993,8 @@ std::uint32_t Executor::rewind_reach(std::uint32_t slot, std::uint32_t position)
         const auto& s = p.sequences.at(slot);
         // hold() keeps the state wherever the sequence stands when a hold begins, so a hold may
         // begin at its position or later; an earlier one only where hold() kept it.
-        const bool keeps = s.held.p != nullptr && (position >= s.position || s.held_at == position ||
-                                                   s.hold_wanted == position);
+        const bool keeps = s.held.bytes != 0 && (position >= s.position || s.held_at == position ||
+                                                 s.hold_wanted == position);
         return keeps ? p.options.max_context : 0;
     });
 }
@@ -3378,6 +4016,9 @@ void Executor::snapshot(std::uint32_t slot, Snapshot& at) {
 void Executor::restore(std::uint32_t slot, const Snapshot& at) {
     (*impl_)([&](auto& p) {
         auto& s = p.sequences.at(slot);
+        if (at.position > p.options.max_context) {
+            throw std::invalid_argument("Mistral 5: invalid checkpoint position");
+        }
         p.copy(s.checkpoint, s.recurrence);
         if (p.sealed_kv) {
             // Pages below the checkpoint's position hold its rows: those it had sealed, and those
@@ -3387,6 +4028,10 @@ void Executor::restore(std::uint32_t slot, const Snapshot& at) {
                                 std::min(s.sealed, at.position / std::uint32_t(kPagedKVPageSize)));
         }
         s.position = at.position;
+        s.proposed = 0;
+        s.trail_offset = 0;
+        s.hold_wanted.reset();
+        if (s.held_at && *s.held_at > at.position) { s.held_at.reset(); }
         s.lora     = at.lora;
         p.image_floors.lower(slot, at.position);
     });
@@ -3414,6 +4059,7 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
     return (*impl_)([&](auto& p) {
         auto& s = p.sequences.at(slot);
         auto n  = at ? at->position : s.position;
+        p.validate_image(n, pages, page_bytes, first);
         // An image holds a sealed cache's pages below its position sealed.
         if (!at) {
             p.seal(s);
@@ -3430,9 +4076,12 @@ void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std:
                           std::size_t page_bytes) {
     (*impl_)([&](auto& p) {
         auto& s = p.sequences.at(slot);
+        p.validate_image(at.position, pages, page_bytes);
         p.back(s, at.position);
         p.image(s, at.position, false, pages, page_bytes, true);
         s.position = at.position;
+        s.proposed = 0;
+        s.trail_offset = 0;
         s.sealed   = at.position / std::uint32_t(kPagedKVPageSize);
         s.lora     = at.lora;
         p.image_floors.loaded(slot);
