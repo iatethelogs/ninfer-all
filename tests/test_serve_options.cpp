@@ -1804,6 +1804,22 @@ int main() {
                              "--tensor-attention", "positions", "--invariant-attention"})
                               .tensor_attention == ninfer::TensorAttention::Positions,
                       "--tensor-attention did not reach serving options");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1",
+                             "--tensor-parallel", "--tensor-attention", "layers"})
+                              .tensor_attention == ninfer::TensorAttention::Layers,
+                      "--tensor-attention layers did not reach serving options");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1",
+                             "--tensor-parallel", "--tensor-attention", "balanced"})
+                              .tensor_attention == ninfer::TensorAttention::BalancedLayers,
+                      "--tensor-attention balanced did not reach serving options");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--tensor-attention", "layers"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures +=
+            check(rejected, "--tensor-attention layers without --tensor-parallel was accepted");
+    }
     {
         bool rejected = false;
         try {

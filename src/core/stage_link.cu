@@ -65,9 +65,10 @@ StageLink::StageLink(const DeviceContext& context, std::size_t from_rank, std::s
     }
     from_device_ = context.rank(from_rank).device;
     to_device_   = context.rank(to_rank).device;
-    transport_   = (from_device_ == to_device_ && !options.force_staged)
-                       ? LinkTransport::Local
-                       : LinkTransport::StagedHost;
+    transport_   = ordered_link_transport(
+        from_device_ == to_device_, options.force_staged, options.prefer_peer,
+        context.peer_access(from_rank, to_rank), context.peer_access(to_rank, from_rank),
+        options.prefer_peer_read);
     ring_.resize(slots_);
 
     try {
@@ -77,7 +78,7 @@ StageLink::StageLink(const DeviceContext& context, std::size_t from_rank, std::s
                 // was current when it was allocated.
                 check(cudaHostAlloc(&slot.data, slot_bytes_, cudaHostAllocPortable),
                       "cudaHostAlloc");
-            } else {
+            } else if (transport_ == LinkTransport::Local) {
                 DeviceBinding bind(to_device_);
                 check_allocation(cudaMalloc(&slot.data, slot_bytes_), "cudaMalloc");
             }
@@ -165,6 +166,9 @@ void StageLink::check_slot(std::size_t slot, std::size_t bytes) const {
 void StageLink::send_payload(const void* source, std::size_t bytes, std::size_t slot,
                              cudaStream_t from_stream) {
     check_slot(slot, bytes);
+    if (direct_link(transport_)) {
+        throw std::logic_error("peer StageLink requires ordered_transfer");
+    }
     const cudaMemcpyKind kind = transport_ == LinkTransport::StagedHost
                                     ? cudaMemcpyDeviceToHost
                                     : cudaMemcpyDeviceToDevice;
@@ -175,6 +179,9 @@ void StageLink::send_payload(const void* source, std::size_t bytes, std::size_t 
 void StageLink::recv_payload(void* destination, std::size_t bytes, std::size_t slot,
                              cudaStream_t to_stream) {
     check_slot(slot, bytes);
+    if (direct_link(transport_)) {
+        throw std::logic_error("peer StageLink requires ordered_transfer");
+    }
     const cudaMemcpyKind kind = transport_ == LinkTransport::StagedHost
                                     ? cudaMemcpyHostToDevice
                                     : cudaMemcpyDeviceToDevice;
@@ -223,6 +230,9 @@ void StageLink::mark_drained(std::size_t slot, cudaStream_t to_stream) {
 void StageLink::send(const void* source, std::size_t bytes, std::size_t slot,
                      cudaStream_t from_stream) {
     check_slot(slot, bytes);
+    if (direct_link(transport_)) {
+        throw std::logic_error("peer StageLink requires ordered_transfer");
+    }
     wait_drained(slot, from_stream);
 
     Slot& target                  = ring_[slot];
@@ -249,6 +259,9 @@ void StageLink::send(const void* source, std::size_t bytes, std::size_t slot,
 void StageLink::recv(void* destination, std::size_t bytes, std::size_t slot,
                      cudaStream_t to_stream) {
     check_slot(slot, bytes);
+    if (direct_link(transport_)) {
+        throw std::logic_error("peer StageLink requires ordered_transfer");
+    }
 
     Slot& source                  = ring_[slot];
     const std::size_t pieces      = source.pieces;
@@ -273,6 +286,39 @@ void StageLink::recv(void* destination, std::size_t bytes, std::size_t slot,
         // last piece has been read rather than when the whole transfer is done.
         check(cudaEventRecord(source.drained[piece], to_stream), "recv fence");
         source.drained_capture[piece] = capture;
+    }
+}
+
+void StageLink::ordered_transfer(const void* source, void* destination, std::size_t bytes,
+                                 std::size_t slot, cudaStream_t from_stream,
+                                 cudaStream_t to_stream) {
+    check_slot(slot, bytes);
+    if (!direct_link(transport_)) {
+        send(source, bytes, slot, from_stream);
+        recv(destination, bytes, slot, to_stream);
+        return;
+    }
+    // A CUDA D2D memcpy on an endpoint with verified access to its peer is a direct copy;
+    // unlike cudaMemcpyPeerAsync, this is the memcpy form already used by the TP graphs.
+    // The root-holder round trip orders both ends between uses, so no intermediate slot or
+    // extra local copy is required. This event also joins the receiver to the sender's capture.
+    auto& fence = ring_[slot].filled[0];
+    {
+        DeviceBinding bind(from_device_);
+        if (transport_ == LinkTransport::PeerWrite && bytes) {
+            check(
+                cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDeviceToDevice, from_stream),
+                "peer write");
+        }
+        check(cudaEventRecord(fence, from_stream), "peer transfer fence");
+    }
+    {
+        DeviceBinding bind(to_device_);
+        check(cudaStreamWaitEvent(to_stream, fence, 0), "peer transfer wait");
+        if (transport_ == LinkTransport::PeerRead && bytes) {
+            check(cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDeviceToDevice, to_stream),
+                  "peer read");
+        }
     }
 }
 

@@ -161,7 +161,11 @@ experts, beside a context lookup of 8) or by context lookup, encodes images with
 pinned memory), and keeps its routed experts on the GPU, in pinned host memory or in the artifact's
 files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`, on the devices or from host or disk) and, where the
-first lacks the memory for them, take the output matrix and MLPs. Flash
+first lacks the memory for them, take the output matrix and MLPs. With host/disk experts,
+`--tensor-attention layers` places whole target DSA sublayers and FP8 KV on peer ranks,
+with each rank growing its own stable-address regions beside its expert cache.
+`--tensor-attention balanced` also relocates complete GDP mixers with rank-local recurrent
+state and rollback storage; the root still carries residual connections and routing. Flash
 422B-A24B's geometry runs through the same code (`docs/mistral5.md#flash-422b-a24b`).
 Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`; `src/models/muse_glimmer`,
 `runtime/engine/muse_glimmer_core`, `docs/muse-glimmer.md`) is an eighth explicit family, Meta's

@@ -109,7 +109,7 @@ enum class ExpertDirect : std::uint8_t {
     Off,
 };
 
-// Qwen3.5-core tensor parallelism: how the devices divide a full-attention layer.
+// Attention placement under tensor/expert parallelism.
 enum class TensorAttention : std::uint8_t {
     // Each device holds a run of the KV heads with their cache and query heads; devices past the
     // KV-head count hold no attention.
@@ -118,6 +118,10 @@ enum class TensorAttention : std::uint8_t {
     // head, attends over its own keys, and merges its query heads' partial outputs with the
     // others' before its share of the output projection.
     Positions,
+    // Mistral 5 host/disk experts: place complete target DSA layers with their FP8 KV.
+    Layers,
+    // Mistral 5: also balance whole GDP mixers and rank-local recurrent state.
+    BalancedLayers,
 };
 
 // Expert parallelism over Gemma 4, Flint or Inkling 2 device experts: which routed experts each
