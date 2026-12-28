@@ -127,6 +127,51 @@ class QualificationTest(unittest.TestCase):
         self.assertEqual(Q.gap_stats([])["max_ms"], None)
         self.assertEqual(Q.gap_stats(list(range(1, 21)))["p95_ms"], 19)
 
+    def test_staggered_waits_for_first_visible_output(self):
+        from threading import Event
+        launched_second = Event()
+        first_visible = Event()
+        a, b = [1], [2]
+
+        def mock_stream(url, ids, output=32, cache=False, on_first=None):
+            if ids == a:
+                self.assertFalse(launched_second.is_set())
+                first_visible.set()
+                on_first()
+                self.assertTrue(launched_second.wait(1))
+                return {"stream_started_s": 1, "stream_finished_s": 4}
+            self.assertTrue(first_visible.is_set())
+            launched_second.set()
+            return {"stream_started_s": 2, "stream_finished_s": 5}
+
+        with patch.object(Q, "stream_completion", side_effect=mock_stream):
+            rows, _ = Q.staggered_concurrent("url", (a, b), 512)
+        self.assertEqual(len(rows), 2)
+        self.assertLess(rows[1]["stream_started_s"], rows[0]["stream_finished_s"])
+        with patch.object(Q, "stream_completion", return_value={"stream_started_s": 1,
+                                                                 "stream_finished_s": 2}):
+            with self.assertRaisesRegex(RuntimeError, "without visible output"):
+                Q.staggered_concurrent("url", (a, b), 512)
+
+    def test_mixed_phase_proof_requires_actual_overlap(self):
+        rows = [
+            {"scenario": "parallel", "group_started_unix": 1, "group_finished_unix": 2},
+            {"scenario": "staggered", "group_started_unix": 3, "group_finished_unix": 4,
+             "paced_prefill_steps": 1},
+            {"scenario": "staggered", "group_started_unix": 5, "group_finished_unix": 6},
+        ]
+        samples = [
+            {"time": 1.5, "load": {"requests": {"prefilling": 1, "decode_ready": 1}}},
+            {"time": 5.5, "load": {"requests": {"prefilling": 2, "decode_ready": 0}}},
+        ]
+        Q.annotate_mixed_phase(rows, samples)
+        self.assertEqual([r["mixed_phase_proven"] for r in rows], [True, True, False])
+        self.assertEqual([r["mixed_phase_samples"] for r in rows], [1, 0, 0])
+        args = Q.parse(["--model", "/models/a.ninfer", "--latency-only", "--staggered"])
+        self.assertTrue(args.staggered and args.latency_only)
+        with self.assertRaisesRegex(RuntimeError, "requires --latency-only"):
+            Q.parse(["--model", "/models/a.ninfer", "--single-only", "--staggered"])
+
     def test_single_only_and_latency_only_choose_expected_scenarios(self):
         args = argparse.Namespace(sizes=[6], reps=1, output=2, single_only=True, latency_only=False)
         case = Q.Case("v5", "v5", "layers", False, 8192, 524288)
@@ -138,13 +183,15 @@ class QualificationTest(unittest.TestCase):
         with patch.object(Q, "completion", return_value=fake) as single, \
              patch.object(Q, "concurrent", return_value=(pair, 2)) as concurrent, \
              patch.object(Q, "phase_metrics", return_value=before), \
-             patch.object(Q, "wait_phase_metrics", return_value=after), \
+             patch.object(Q, "wait_phase_metrics", return_value=after) as wait_metrics, \
              contextlib.redirect_stdout(io.StringIO()):
             updates = []
             rows = Q.rows_for(case, 8192, 8192, args, "url",
                               lambda r: updates.append(len(r)))
             self.assertEqual([r["scenario"] for r in rows], ["single"])
             self.assertEqual(single.call_count, 2)  # warmup and measured request
+            self.assertEqual(wait_metrics.call_args_list[0].args[2:], (512, 16, 1))
+            self.assertEqual(wait_metrics.call_args_list[1].args[2:], (6, 2, 1))
             concurrent.assert_not_called()
             self.assertEqual(updates, [1])
             single.reset_mock()

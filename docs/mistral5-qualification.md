@@ -96,6 +96,16 @@ python3 scripts/mistral5-qualify.py --model "$MODEL_DIR/$MODEL" \
   --placement compact --moe-result direct-gather --out results-v5-latency
 ```
 
+For a directed mixed-work regression, add `--staggered` to the latency-only
+command: client B starts only after the first visible output of client A. This
+avoids a false pass when equal simultaneous prompts finish prefill together.
+Each pair must show concurrent prefill and decode-ready work in load telemetry
+or a positive paced-prefill counter delta; otherwise the directed test fails
+as inconclusive. The same-time test also reports whether this overlap was
+observed, without claiming that simultaneous submission necessarily exercised
+the mixed scheduler. The CSV includes these observations and paced-prefill
+counters when the server provides them.
+
 Select `--modes layers` for one container; use `--focused` for both single and parallel
 rows under only your selected settings. Focused defaults are layers, exact, 8192 chunk.
 Try `--moe-result direct-combine` separately to test fused peer-result accumulation,

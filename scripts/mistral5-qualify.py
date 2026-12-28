@@ -171,7 +171,7 @@ def gap_stats(samples):
             "max_ms": ordered[-1], "samples": len(ordered)}
 
 
-def stream_completion(url, ids, output=32, cache=False):
+def stream_completion(url, ids, output=32, cache=False, on_first=None):
     body = completion_body(ids, output, cache, True)
     request = urllib.request.Request(url + "/completion",
         data=json.dumps(body, separators=(",", ":")).encode(),
@@ -193,10 +193,14 @@ def stream_completion(url, ids, output=32, cache=False):
                     visible.append(now)
                     token_counts.append(count if isinstance(count, int) else 0)
                     engine_timestamps.append(event.get("timings", {}).get("predicted_ms"))
+                    if len(visible) == 1 and on_first is not None:
+                        on_first()
     except urllib.error.HTTPError as error:
         raise RuntimeError(f"HTTP {error.code} /completion: {error.read().decode()[:2000]}") from error
     require(terminal is not None, "SSE missing terminal response")
-    result = completion_row(terminal, ids, output, cache, time.monotonic() - started)
+    finished = time.monotonic()
+    result = completion_row(terminal, ids, output, cache, finished - started)
+    result.update(stream_started_s=started, stream_finished_s=finished)
     gaps = [(b - a) * 1000 for a, b in zip(visible, visible[1:])]
     # UTF-8/stop filtering may suppress some tokens or merge several into one delta.
     # Never infer invisible inter-token delays or count terminal EOS as an output.
@@ -224,6 +228,46 @@ def concurrent(url, prompts, output, cache=False, stream=False):
         jobs = [pool.submit(run, ids) for ids in prompts]
         rows = [job.result() for job in jobs]
     return rows, time.monotonic() - start
+
+
+def staggered_concurrent(url, prompts, output, cache=False):
+    """Submit B only when A actually emits visible text, not at a fixed delay."""
+    require(len(prompts) == 2, "staggered scenario needs two clients")
+    ready, first_visible = threading.Event(), threading.Event()
+
+    def mark():
+        first_visible.set()
+        ready.set()
+
+    start = time.monotonic()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(stream_completion, url, prompts[0], output, cache, mark)
+        first.add_done_callback(lambda _: ready.set())
+        require(ready.wait(timeout=14400), "first client emitted no output before deadline")
+        if not first_visible.is_set():
+            first.result()  # propagate any HTTP or generation failure
+            raise RuntimeError("first client finished without visible output")
+        second = pool.submit(stream_completion, url, prompts[1], output, cache)
+        rows = [first.result(), second.result()]
+    require(rows[1]["stream_started_s"] < rows[0]["stream_finished_s"],
+            "first client finished before the second began; no staggered overlap")
+    return rows, time.monotonic() - start
+
+
+def annotate_mixed_phase(rows, samples):
+    """A same-time submission is not evidence that prefill and decode overlapped."""
+    mixed_times = sorted(s["time"] for s in samples if "load" in s and
+                         s["load"]["requests"].get("prefilling", 0) > 0 and
+                         s["load"]["requests"].get("decode_ready", 0) > 0)
+    for row in rows:
+        if row["scenario"] not in ("parallel", "staggered"):
+            continue
+        if "group_started_unix" not in row:
+            continue
+        start, end = row["group_started_unix"], row["group_finished_unix"]
+        observed = sum(start <= timestamp <= end for timestamp in mixed_times)
+        row["mixed_phase_samples"] = observed
+        row["mixed_phase_proven"] = bool(observed or row.get("paced_prefill_steps", 0) > 0)
 
 
 def effective_chunk(log):
@@ -353,8 +397,11 @@ def serve(args, case, case_dir):
             require("MoE activation exchange pinned-host staging: 0.00 MiB" in initial,
                     "fully connected topology did not use all-direct MoE transport")
         if case.moe_result != "copy" and case.transport == "auto":
-            direct = re.search(r"MoE direct-gather verified peers (\d+)/(\d+)", initial)
-            require(direct and int(direct[1]) > 0, "direct-result case did not verify any peer views")
+            views = re.findall(r"MoE direct-gather verified peers (\d+)/(\d+)", initial)
+            direct = views[-1] if views else None
+            require(direct and int(direct[0]) > 0, "direct-result case did not verify any peer views")
+            if direct[0] != direct[1]:
+                print(f"  WARNING: only {direct[0]}/{direct[1]} peer result views verified", flush=True)
             if case.moe_result == "direct-combine":
                 require("MoE direct-combine enabled (wide calls)" in initial,
                         "direct-combine was requested but not enabled")
@@ -468,13 +515,17 @@ PHASE_METRICS = (
     "llamacpp:prompt_tokens_total", "llamacpp:prompt_seconds_total",
     "llamacpp:tokens_predicted_total", "llamacpp:tokens_predicted_seconds_total",
 )
+PACE_METRICS = {
+    "ninfer:paced_prefill_steps_total": "paced_prefill_steps",
+    "ninfer:paced_prefill_deferred_tokens_total": "paced_prefill_deferred_tokens",
+}
 
 
 def phase_metrics(url):
     values = {}
     for line in api(url, "/metrics", raw=True, timeout=10).splitlines():
         fields = line.split()
-        if len(fields) >= 2 and fields[0] in PHASE_METRICS:
+        if len(fields) >= 2 and (fields[0] in PHASE_METRICS or fields[0] in PACE_METRICS):
             values[fields[0]] = float(fields[1])
     require(all(key in values for key in PHASE_METRICS), "missing phase counters")
     return values
@@ -485,10 +536,16 @@ def phase_delta(before, after):
     require(min(prefill, prompt_s, decoded, decode_s) >= 0, "phase counter reset")
     require(not prefill or prompt_s > 0, "prefill counter advanced without execution time")
     require(not decoded or decode_s > 0, "decode counter advanced without execution time")
-    return {"engine_prefill_tokens": prefill, "engine_prefill_seconds": prompt_s,
-            "engine_decode_tokens": decoded, "engine_decode_seconds": decode_s,
-            "engine_prefill_tok_s": prefill / prompt_s if prompt_s else 0,
-            "engine_decode_tok_s": decoded / decode_s if decode_s else 0}
+    result = {"engine_prefill_tokens": prefill, "engine_prefill_seconds": prompt_s,
+              "engine_decode_tokens": decoded, "engine_decode_seconds": decode_s,
+              "engine_prefill_tok_s": prefill / prompt_s if prompt_s else 0,
+              "engine_decode_tok_s": decoded / decode_s if decode_s else 0}
+    for metric, field in PACE_METRICS.items():
+        if metric in before and metric in after:
+            delta = after[metric] - before[metric]
+            require(delta >= 0, "paced-prefill counter reset")
+            result[field] = delta
+    return result
 
 
 def wait_phase_metrics(url, before, expected_prefill, output, clients):
@@ -526,7 +583,11 @@ def rows_for(case, chunk, span, args, url, on_rows=None):
     rows = []
     # Matching warmup keeps cold model/kernel loading out of measured samples.
     print("  WARMUP", flush=True)
+    warm_before = phase_metrics(url)
     completion(url, prompt(512, 123), 16)
+    # Terminal publication and metric snapshots are distinct. Wait for warmup
+    # accounting before taking the first measured baseline.
+    wait_phase_metrics(url, warm_before, 512, 16, 1)
     for size, repeat in itertools.product(args.sizes, range(args.reps)):
         a, b = prompt(size, 17 + repeat), prompt(size, 91 + repeat)
 
@@ -544,7 +605,7 @@ def rows_for(case, chunk, span, args, url, on_rows=None):
                   ", ".join(f"{r['timings']['prompt_per_second']:.1f}/"
                             f"{r['timings']['predicted_per_second']:.1f}" for r in results),
                   flush=True)
-            if label == "parallel":
+            if label in ("parallel", "staggered"):
                 stats = gap_stats([g for r in results for g in r["sse_gap_ms"]])
                 print("    SSE output pauses (ms):", stats, flush=True)
 
@@ -557,12 +618,21 @@ def rows_for(case, chunk, span, args, url, on_rows=None):
             middle = wait_phase_metrics(url, before, size, args.output, 1)
             record("single", [single], single["wall_seconds"], phase_delta(before, middle))
         if not getattr(args, "single_only", False):
-            print(f"  PARALLEL {size} tokens/client (streaming), repetition {repeat + 1}/{args.reps}",
+            staggered = getattr(args, "staggered", False)
+            label = "staggered" if staggered else "parallel"
+            print(f"  {label.upper()} {size} tokens/client (streaming), repetition {repeat + 1}/{args.reps}",
                   flush=True)
-            with stage_progress(f"PARALLEL {size}"):
-                pair, wall = concurrent(url, (a, b), args.output, stream=True)
+            started = time.time()
+            with stage_progress(f"{label.upper()} {size}"):
+                if staggered:
+                    pair, wall = staggered_concurrent(url, (a, b), args.output)
+                else:
+                    pair, wall = concurrent(url, (a, b), args.output, stream=True)
+            finished = time.time()
             after = wait_phase_metrics(url, middle, 2 * size, args.output, 2)
-            record("parallel", pair, wall, phase_delta(middle, after))
+            phases = phase_delta(middle, after)
+            phases.update(group_started_unix=started, group_finished_unix=finished)
+            record(label, pair, wall, phases)
             if getattr(args, "latency_only", False):
                 require(all(r["sse_gap"]["samples"] for r in pair),
                         "no visible inter-output pause samples for at least one client")
@@ -665,7 +735,8 @@ def write_summary(directory, cases):
                "engine_decode_median_tok_s", "aggregate_median_generated_tok_s",
                "sse_gap_p95_ms", "sse_gap_max_ms", "sse_worst_request_p95_ms", "sse_gap_samples",
                "sse_complete_token_coverage", "engine_visible_gap_p95_ms",
-               "engine_visible_gap_max_ms", "sse_ttft_median_ms", "note"]
+               "engine_visible_gap_max_ms", "sse_ttft_median_ms", "mixed_phase_proven",
+               "paced_prefill_steps", "paced_prefill_deferred_tokens", "note"]
     csv_tmp = directory / "summary.csv.tmp"
     with csv_tmp.open("w", newline="") as file:
         writer = csv.DictWriter(file, fieldnames=columns)
@@ -707,12 +778,18 @@ def write_summary(directory, cases):
                     "aggregate_median_generated_tok_s": statistics.median(group_rates),
                     "sse_gap_p95_ms": gap["p95_ms"], "sse_gap_max_ms": gap["max_ms"],
                     "sse_worst_request_p95_ms": max(request_p95) if request_p95 else None,
-                    "sse_gap_samples": gap["samples"] if scenario == "parallel" else None,
+                    "sse_gap_samples": gap["samples"] if scenario in ("parallel", "staggered") else None,
                     "sse_complete_token_coverage": (all(r.get("sse_per_token_coverage", False)
-                                                        for r in rows) if scenario == "parallel" else None),
+                                                        for r in rows) if scenario in ("parallel", "staggered") else None),
                     "engine_visible_gap_p95_ms": engine_gap["p95_ms"],
                     "engine_visible_gap_max_ms": engine_gap["max_ms"],
                     "sse_ttft_median_ms": statistics.median(ttft) if ttft else None,
+                    "mixed_phase_proven": (all(r.get("mixed_phase_proven", False) for r in rows)
+                                           if any("mixed_phase_proven" in r for r in rows) else None),
+                    "paced_prefill_steps": (sum(r.get("paced_prefill_steps", 0) for r in rows if r["slot"] == 0)
+                                             if any("paced_prefill_steps" in r for r in rows) else None),
+                    "paced_prefill_deferred_tokens": (sum(r.get("paced_prefill_deferred_tokens", 0) for r in rows if r["slot"] == 0)
+                                                        if any("paced_prefill_deferred_tokens" in r for r in rows) else None),
                     "note": "; ".join(x for x in [
                         "requested chunk not honored" if rows[0]["chunk"] != rows[0]["effective_chunk"] else "",
                         "compact placement fallback" if case.get("compact_status") == "fell back"
@@ -726,7 +803,7 @@ def write_summary(directory, cases):
     # This makes TTFT and the slower client's tail visible without opening JSON.
     request_fields = ["key", "status", "scenario", "repeat", "client", "server_slot",
                       "prompt_tokens", "output_tokens", "effective_chunk", "effective_span",
-                      "prefill_tok_s", "decode_tok_s", "wall_seconds", "visible_ttft_ms",
+                      "prefill_tok_s", "decode_tok_s", "wall_seconds", "engine_ttft_ms", "visible_ttft_ms",
                       "gap_p95_ms", "gap_max_ms", "gap_samples", "every_token_visible",
                       "engine_visible_gap_p95_ms", "engine_visible_gap_max_ms"]
     requests_tmp = directory / "requests.csv.tmp"
@@ -745,6 +822,7 @@ def write_summary(directory, cases):
                     prefill_tok_s=row["timings"]["prompt_per_second"],
                     decode_tok_s=row["timings"]["predicted_per_second"],
                     wall_seconds=row.get("wall_seconds"),
+                    engine_ttft_ms=row["timings"].get("prompt_ms"),
                     visible_ttft_ms=row.get("sse_visible_ttft_ms"),
                     gap_p95_ms=gap.get("p95_ms"), gap_max_ms=gap.get("max_ms"),
                     gap_samples=gap.get("samples"), every_token_visible=row.get("sse_per_token_coverage"),
@@ -954,6 +1032,8 @@ def parse(argv=None):
                         help="only single prefill/decode rows; implies --focused")
     parser.add_argument("--latency-only", action="store_true",
                         help="only concurrent SSE latency measurements at 20k/65k/200k; implies --focused")
+    parser.add_argument("--staggered", action="store_true",
+                        help="with --latency-only, launch client B after client A's first visible output")
     parser.add_argument("--full-only", action="store_true",
                         help="full-capacity qualification without the common-context matrix")
     parser.add_argument("--reverse-order", action="store_true", help="reverse matrix launch order")
@@ -961,6 +1041,7 @@ def parse(argv=None):
     parser.add_argument("--dry-run", action="store_true", help="print plan without launching Docker")
     args = parser.parse_args(argv)
     require(not (args.single_only and args.latency_only), "--single-only excludes --latency-only")
+    require(not args.staggered or args.latency_only, "--staggered requires --latency-only")
     if args.single_only or args.latency_only:
         args.focused = True
     args.sizes = args.sizes or (LATENCY_SIZES if args.latency_only else SIZES)
@@ -1016,7 +1097,7 @@ def main():
         print("Planned serving containers (individual native CTest calls excluded from dry-run):")
         print("Persistent calibration cache:", args.cache_dir)
         print("Input sizes:", args.sizes, "output:", args.output, "reps:", args.reps,
-              "scenarios:", ("parallel" if args.latency_only else
+              "scenarios:", ("staggered" if args.staggered else "parallel" if args.latency_only else
                              "single" if args.single_only else "single+parallel"))
         planned = list(candidates)
         if not args.matrix_only:
@@ -1074,8 +1155,9 @@ def main():
                 statuses = re.findall(r"compact (?:mixer|layers) placement (accepted|fell back)", startup)
                 result["compact_status"] = statuses[-1] if statuses else "not attempted"
                 result["actual_compact"] = result["compact_status"] == "accepted"
-                direct = re.search(r"MoE direct-gather verified peers (\d+)/(\d+)", startup)
-                result["direct_peer_views"] = [int(direct[1]), int(direct[2])] if direct else None
+                views = re.findall(r"MoE direct-gather verified peers (\d+)/(\d+)", startup)
+                direct = views[-1] if views else None
+                result["direct_peer_views"] = [int(n) for n in direct] if direct else None
                 result["actual_direct_combine"] = "MoE direct-combine enabled (wide calls)" in startup
                 root_mix = re.findall(r"(?:layers|balanced) rank 0 holds (\d+) GDP mixers and (\d+) target DSA layers", startup)
                 peer_dsa = re.findall(r"device (\d+) holds (\d+) target attention layers and their FP8 KV", startup)
@@ -1111,6 +1193,14 @@ def main():
                         result["checks"] = safety_checks(args, url, scenario == "full")
                 result["peak_sampled_running"] = telemetry.peak_running
                 result["peak_sampled_kv"] = telemetry.peak_kv
+                if result.get("rows"):
+                    samples = [json.loads(line) for line in
+                               (directory / "telemetry.jsonl").read_text().splitlines()]
+                    annotate_mixed_phase(result["rows"], samples)
+                    if args.staggered:
+                        require(all(row.get("mixed_phase_proven") for row in result["rows"]
+                                    if row["scenario"] == "staggered"),
+                                "staggered launches overlapped, but mixed device work was not observed")
                 if scenario == "full":
                     # Earlier short request pairs could also produce peak_running=2.
                     # Restrict the evidence to samples taken during the full-length pair.
