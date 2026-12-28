@@ -167,7 +167,9 @@ with each rank growing its own stable-address regions beside its expert cache. I
 distributed modes the holder and MoE activation/product exchange use verified P2P where available,
 with host-only fallbacks and an explicit `--tensor-parallel-transport host` control.
 `--tensor-attention balanced` also relocates complete GDP mixers with rank-local recurrent
-state and rollback storage; the root still carries residual connections and routing. Flash
+state and rollback storage; the root still carries residual connections and routing. Exact prefill
+remains the default; relocated mixers keep rank-local decoded/optional Q8 weights across chunks
+when memory permits. See `docs/mistral5-prefill-v3.md` for qualification and profiling. Flash
 422B-A24B's geometry runs through the same code (`docs/mistral5.md#flash-422b-a24b`).
 Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`; `src/models/muse_glimmer`,
 `runtime/engine/muse_glimmer_core`, `docs/muse-glimmer.md`) is an eighth explicit family, Meta's

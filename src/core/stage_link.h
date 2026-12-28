@@ -134,6 +134,13 @@ public:
     void ordered_transfer(const void* source, void* destination, std::size_t bytes,
                           std::size_t slot, cudaStream_t from_stream, cudaStream_t to_stream);
 
+    // Two disjoint payloads with the same direct transport and endpoints, joined by one
+    // producer/consumer event pair. Used for the DSA activation rows and position cells;
+    // a staged caller must keep using its own independent slots.
+    void ordered_transfer_pair(const void* source, void* destination, std::size_t bytes,
+                               const void* aux_source, void* aux_destination, std::size_t aux_bytes,
+                               std::size_t slot, cudaStream_t from_stream, cudaStream_t to_stream);
+
 private:
     struct Slot {
         void* data = nullptr;

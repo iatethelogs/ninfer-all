@@ -125,6 +125,79 @@ int main() {
         return 15;
     }
 
+    // Compact mode keeps mixers on the root unless its full-slot memory estimate needs
+    // relief. Compare the number of ordered root/peer round trips to the byte-balanced
+    // policy on the same homogeneous geometry and budget.
+    constexpr auto MiB = 1ULL << 20;
+    const std::array<std::uint64_t, 5> compact_room{10 * GiB, 10 * GiB, 10 * GiB, 10 * GiB, 10 * GiB};
+    const std::array<std::uint8_t, 5> direct{0, 0, 0, 0, 0};
+    auto baseline_room = compact_room;
+    std::array<std::uint64_t, 5> baseline_workspace{};
+    const auto full_attention = distribute_attention(payloads, baseline_room,
+        balanced_target(payloads, baseline_room.size(), 0), 4 * GiB, 768 * MiB,
+        baseline_workspace);
+    const auto full_gdp = distribute_attention(gdps, baseline_room,
+        balanced_target(gdps, baseline_room.size(), 0), 4 * GiB, GiB, baseline_workspace);
+    const auto compact = compact_mixer_placement(payloads, gdps, compact_room, 3 * GiB,
+                                                 4 * GiB, 768 * MiB, GiB, direct);
+    const auto remote = [](const auto& ranks) {
+        return std::ranges::count_if(ranks, [](int r) { return r != 0; });
+    };
+    if (!compact || compact->attention.moved + compact->gdp.moved < 3 * GiB ||
+        !compact->attention.moved || !compact->gdp.moved ||
+        compact->room.front() != compact_room.front() ||
+        remote(compact->attention.ranks) + remote(compact->gdp.ranks) >=
+            remote(full_attention.ranks) + remote(full_gdp.ranks)) { return 21; }
+
+    // The rank with most VRAM is host-only. A sufficient asymmetric direct link is
+    // preferred even though its capacity is smaller. A larger relief requirement can
+    // use the host fallback, but no partial plan escapes a failed estimate.
+    const std::array<std::uint64_t, 3> topology_room{10 * GiB, 10 * GiB, 6 * GiB};
+    const std::array<std::uint8_t, 3> topology_penalty{0, 2, 1};
+    const std::array<std::uint64_t, 2> a_payload{GiB, GiB}, g_payload{256 * MiB, 256 * MiB};
+    const auto preferred = compact_mixer_placement(a_payload, g_payload, topology_room, GiB,
+                                                   4 * GiB, 512 * MiB, 512 * MiB, topology_penalty);
+    if (!preferred || std::ranges::count(preferred->attention.ranks, 2) != 1 ||
+        std::ranges::count(preferred->gdp.ranks, 2) != 1 || preferred->room[1] != topology_room[1]) {
+        return 22;
+    }
+    const auto fallback = compact_mixer_placement(a_payload, g_payload, topology_room, 2 * GiB,
+                                                  4 * GiB, 512 * MiB, 512 * MiB, topology_penalty);
+    if (!fallback || !std::ranges::count(fallback->attention.ranks, 1) ||
+        fallback->attention.moved + fallback->gdp.moved < 2 * GiB) { return 23; }
+    if (compact_mixer_placement(a_payload, g_payload, topology_room, 4 * GiB, 4 * GiB,
+                                512 * MiB, 512 * MiB, topology_penalty)) { return 24; }
+
+    const auto verify_compact = [&](const auto& c, auto a, auto g, auto initial, auto target,
+                                    auto floor, auto a_work, auto g_work) {
+        std::vector<std::uint64_t> used(initial.size()), scratch(initial.size());
+        const auto charge = [&](const auto& ranked, auto payload, auto workspace) {
+            std::uint64_t moved = 0;
+            for (std::size_t i = 0; i < payload.size(); ++i) {
+                const auto r = ranked.ranks[i];
+                if (r < 0 || std::size_t(r) >= initial.size()) { return false; }
+                if (!r) { continue; }
+                if (!payload[i]) { return false; }
+                used[r] += payload[i];
+                moved += payload[i];
+                scratch[r] = std::max(scratch[r], std::uint64_t(workspace));
+            }
+            return moved == ranked.moved && moved;
+        };
+        if (!charge(c.attention, a, a_work) || !charge(c.gdp, g, g_work) ||
+            c.attention.moved + c.gdp.moved < target) { return false; }
+        for (std::size_t r = 0; r < initial.size(); ++r) {
+            if (used[r] + scratch[r] > initial[r] ||
+                c.room[r] != initial[r] - used[r] - scratch[r] ||
+                (used[r] && c.room[r] < floor)) { return false; }
+        }
+        return true;
+    };
+    if (!verify_compact(*compact, payloads, gdps, compact_room, 3 * GiB,
+                        4 * GiB, 768 * MiB, GiB) ||
+        !verify_compact(*fallback, a_payload, g_payload, topology_room, 2 * GiB,
+                        4 * GiB, 512 * MiB, 512 * MiB)) { return 25; }
+
     // Test unaligned/adjacent cache planes and transactional growth against a naive bitmap.
     // Includes ranges spanning a committed granule plus new granules, which must not be
     // released when a later rank fails. 2,000 deterministic cases with overlapping intervals.
@@ -163,6 +236,30 @@ int main() {
             if (delta[i] != (new_map[i] && !old_map[i])) { return 17; }
         }
     }
+    for (unsigned trial = 0; trial < 2000; ++trial) {
+        std::array<std::uint64_t, 5> memory;
+        std::array<std::uint8_t, 5> link;
+        std::array<std::uint64_t, 8> a;
+        std::array<std::uint64_t, 32> g;
+        for (std::size_t r = 0; r < memory.size(); ++r) {
+            memory[r] = (32 + next() % 64) * 128 * MiB;
+            link[r] = next() % 3;
+        }
+        for (auto& bytes : a) { bytes = (next() % 12) * 64 * MiB; }
+        for (auto& bytes : g) { bytes = (next() % 8) * 32 * MiB; }
+        const auto relief = (next() % 64) * 64 * MiB;
+        if (auto c = compact_mixer_placement(a, g, memory, relief, 4 * GiB,
+                                             768 * MiB, GiB, link)) {
+            if (!verify_compact(*c, a, g, memory, relief, 4 * GiB, 768 * MiB, GiB)) {
+                return 26;
+            }
+            if (auto again = compact_mixer_placement(a, g, memory, relief, 4 * GiB,
+                                                     768 * MiB, GiB, link);
+                !again || c->attention.ranks != again->attention.ranks ||
+                c->gdp.ranks != again->gdp.ranks || c->room != again->room) { return 27; }
+        }
+    }
+
     // Five GPUs: exhaust every combination of directed root/peer links (4 peers, 8 bits).
     // Host fallback is allocated only for peers with neither verified direction; an
     // asymmetric link still uses direct read/write, and force-host remains a control.
@@ -199,6 +296,6 @@ int main() {
         }
     }
     std::cout << "PASS Mistral 5 whole attention placement and 2 x 524288 FP8 layout; balanced GDP "
-                 "state/trail layout; shared workspace, exact KV growth/rollback, 1024 MoE transport plans\n";
+                 "state/trail layout; compact placement and topology/fallback; shared workspace, exact KV growth/rollback, 1024 MoE transport plans\n";
     return 0;
 }

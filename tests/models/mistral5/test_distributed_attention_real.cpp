@@ -49,11 +49,15 @@ EngineOptions options_for(const char* artifact, const std::vector<int>& gpus, Te
     options.artifact_path         = artifact;
     options.devices               = gpus;
     options.tensor_parallel       = true;
+    options.fast_prefill = std::getenv("NINFER_MISTRAL5_TEST_FAST_PREFILL") != nullptr;
     options.tensor_attention                     = mode;
     options.tensor_parallel_transport            = transport;
     options.max_context           = context;
     options.max_concurrency       = 2;
     options.prefill_chunk         = 512;
+    if (const char* chunk = std::getenv("NINFER_MISTRAL5_TEST_CHUNK")) {
+        options.prefill_chunk = std::uint32_t(std::stoul(chunk));
+    }
     options.kv_cache              = KvCacheStorage::Fp8E4M3Row256;
     options.expert_residency      = ExpertResidency::Host;
     options.context_cache.enabled = false;

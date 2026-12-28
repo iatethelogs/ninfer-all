@@ -14,6 +14,7 @@
 #include "runtime/engine/weight_values.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <numeric>
@@ -128,11 +129,6 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                 }
             }
         }
-        // The root's lossy integer prefill workspace is not replicated by remote holders.
-        // Do not silently run different arithmetic on layers just because their owners differ.
-        if (options.fast_prefill) {
-            throw std::invalid_argument("Mistral 5: distributed mixers do not support --fast-prefill; remove that option");
-        }
     }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
@@ -243,10 +239,38 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                             : shares[0] / std::accumulate(shares.begin(),
                                                                           shares.end(), 0.0);
         const std::uint64_t recurrent = states * recurrent_state_bytes(reader, mtp);
+        std::vector<std::uint8_t> compact_penalties;
+        if (balanced) {
+            if (const char* policy = std::getenv("NINFER_MISTRAL5_MIXER_PLACEMENT");
+                policy && *policy) {
+                if (std::string_view(policy) == "compact") {
+                    compact_penalties.resize(device.size());
+                    for (std::size_t r = 1; r < device.size(); ++r) {
+                        const bool write = device.peer_access(0, r);
+                        const bool read = device.peer_access(r, 0);
+                        const bool staged =
+                            options.tensor_parallel_transport == TensorParallelTransport::Host ||
+                            (!write && !read);
+                        compact_penalties[r] = staged ? 2 : (write && read ? 0 : 1);
+                    }
+                } else if (std::string_view(policy) != "balanced") {
+                    throw std::invalid_argument(
+                        "NINFER_MISTRAL5_MIXER_PLACEMENT: balanced or compact");
+                }
+            }
+        }
         ranks                             = place_matrices(
             reader, held, rank_free_bytes(device), caches + recurrent + vision, share,
             distribute ? std::uint64_t(row) * options.max_context * options.max_concurrency : 0,
-            balanced ? states * recurrent_state_bytes(reader, false) / gdp_layers : 0);
+            balanced ? states * recurrent_state_bytes(reader, false) / gdp_layers : 0,
+            compact_penalties);
+        if (!compact_penalties.empty()) {
+            publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Info,
+                "Mistral 5: compact mixer placement %s",
+                ranks.compact_mixers ? "accepted (whole-slot byte budget)"
+                                     : "fell back to balanced (estimated root relief unavailable)");
+        }
         // Flash's drafts do not pay where its first device is this short of memory: over two RTX
         // 4090, experts in host memory, without drafts and with two, prompts of 57,000 tokens took
         // 44.6 and 76.5 s (the MTP block takes the room of their spans), those of 3,700 6.5 and
@@ -373,8 +397,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     // 2048-token chunk a launch, and every expert placement computes the same bits. Beside an elastic
     // cache of host or disk experts, a chunk wider than 2048 tokens borrows its workspace from the
     // cache while it runs. RTX 5090, host experts, no drafts, a 64,000-token prompt: the first token
-    // after 5.79 instead of 6.77 s. --prefill-chunk takes up to 8192.
-    const auto ceiling = std::min({8192U, options.prefill_chunk ? options.prefill_chunk : 8192U,
+    // after 5.79 instead of 6.77 s. --prefill-chunk explicitly takes up to 16384; the default remains 8192.
+    const auto ceiling = std::min({16384U, options.prefill_chunk ? options.prefill_chunk : 8192U,
                                    std::max(256U, options.max_context)});
     // Where the sequences' growing caches do not all reach max_context even at the narrowest
     // chunk, they share the room there is (Options::share_context), as Qwen3.8-Flash-Next's

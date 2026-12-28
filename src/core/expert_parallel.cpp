@@ -1,5 +1,6 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/prefill_profile.h"
 #include "core/expert_parallel.h"
 #include "core/gpu_socket.h"
 #include "core/tensor_parallel.h"
@@ -48,7 +49,8 @@ void destroy_ev(cudaEvent_t& ev) noexcept {
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
                                                std::size_t input_bytes, std::size_t part_bytes,
                                                bool force_staged, bool graph_waits,
-                                               bool prefer_peer, bool prefer_peer_read)
+                                               bool prefer_peer, bool prefer_peer_read,
+                                               bool prefer_input_read)
     : root_device_(context.size() > 0 ? context.rank(0).device : 0), input_bytes_(input_bytes),
       part_bytes_(part_bytes), graph_waits_(graph_waits) {
     if (context.size() < 2) {
@@ -63,7 +65,7 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
     for (std::size_t r = 1; r < context.size(); ++r) {
         down_routes.push_back(ordered_link_transport(context.same_physical_device(0, r),
             force_staged, prefer_peer, context.peer_access(0, r), context.peer_access(r, 0),
-            prefer_peer_read));
+            prefer_peer_read || prefer_input_read));
     }
     shared_ = share_staged_expert_input(down_routes);
     // Rank 0 writes every input and reads every part, so the remaining staging buffers sit beside it.
@@ -76,7 +78,7 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
             peer.down = std::make_unique<StageLink>(
                 context, 0, r, StageLinkOptions{.slot_bytes = input_bytes, .slots = 2,
                     .force_staged = force_staged, .prefer_peer = prefer_peer,
-                    .prefer_peer_read = prefer_peer_read});
+                    .prefer_peer_read = prefer_peer_read || prefer_input_read});
         }
         peer.up = std::make_unique<StageLink>(
             context, r, 0, StageLinkOptions{.slot_bytes = part_bytes, .slots = 2,
@@ -176,6 +178,7 @@ std::size_t ExpertParallelExchange::send(const void* source, std::size_t bytes,
         if (peers_[r].down) { continue; }
         for (std::size_t piece = 0; piece < target.pieces; ++piece) {
             if (peers_[r].drained_capture[slot][piece] != capture) { continue; }
+            prefill_profile::Scope wait("shared_input_wait_drained", stream, 0, peers_[r].device, root_device_);
             CUDA_CHECK(cudaStreamWaitEvent(stream, peers_[r].drained[slot][piece], 0));
         }
     }
@@ -186,6 +189,7 @@ std::size_t ExpertParallelExchange::send(const void* source, std::size_t bytes,
         const std::size_t offset = std::min(piece * piece_bytes, bytes);
         const std::size_t length = std::min(piece_bytes, bytes - offset);
         if (length != 0) {
+            prefill_profile::Scope timing("shared_input_d2h", stream, length, root_device_, -1);
             CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(target.host) + offset,
                                        static_cast<const std::byte*>(source) + offset, length,
                                        cudaMemcpyDeviceToHost, stream));
@@ -219,9 +223,13 @@ void* ExpertParallelExchange::receive(std::size_t rank, std::size_t bytes, std::
     for (std::size_t piece = 0; piece < pieces; ++piece) {
         const std::size_t offset = std::min(piece * piece_bytes, bytes);
         const std::size_t length = std::min(piece_bytes, bytes - offset);
-        CUDA_CHECK(cudaStreamWaitEvent(stream, source.filled[piece], 0));
+        {
+            prefill_profile::Scope wait("shared_input_wait_filled", stream, 0, root_device_, peer.device);
+            CUDA_CHECK(cudaStreamWaitEvent(stream, source.filled[piece], 0));
+        }
         const unsigned long long capture = stream_capture_id(stream);
         if (length != 0) {
+            prefill_profile::Scope timing("shared_input_h2d", stream, length, -1, peer.device);
             CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(peer.input.p) + offset,
                                        static_cast<const std::byte*>(source.host) + offset, length,
                                        cudaMemcpyHostToDevice, stream));
@@ -275,6 +283,7 @@ std::vector<void*> ExpertParallelExchange::collect(cudaStream_t stream) {
         }
     } else {
         CUDA_CHECK(cudaEventRecord(parts_ready_, receipt_));
+        prefill_profile::Scope wait("moe_collect_wait", stream);
         CUDA_CHECK(cudaStreamWaitEvent(stream, parts_ready_, 0));
     }
     std::vector<void*> out;

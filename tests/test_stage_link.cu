@@ -14,6 +14,7 @@
 #include "core/device_buffer.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
+#include "core/prefill_profile.h"
 #include "core/stage_link.h"
 #include "cuda_availability.h"
 
@@ -172,19 +173,20 @@ constexpr std::size_t kSlotBytes = (3U << 20) + 4096;
 // eagerly again.
 int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged,
                           bool graph_waits = false, bool prefer_peer = false,
-                          bool prefer_read = false) {
+                          bool prefer_read = false, bool prefer_input_read = false) {
     int failures = 0;
     constexpr std::size_t large = ninfer::kLinkMinimumPipelinedBytes + 13;
     constexpr std::size_t sizes[] = {large, 4096, 4096, large, large};
     ninfer::ExpertParallelExchange exchange(ctx, large, large, force_staged, graph_waits,
-                                             prefer_peer, prefer_read);
+                                             prefer_peer, prefer_read, prefer_input_read);
     using ninfer::LinkTransport;
     std::size_t direct_copies = 0, staged_inputs = 0, staged_outputs = 0;
     std::vector<LinkTransport> down_routes, up_routes;
     for (std::size_t r = 1; r < ctx.size(); ++r) {
         const auto expected = [&](std::size_t from, std::size_t to) {
             return ninfer::ordered_link_transport(ctx.same_physical_device(from, to), force_staged,
-                prefer_peer, ctx.peer_access(from, to), ctx.peer_access(to, from), prefer_read);
+                prefer_peer, ctx.peer_access(from, to), ctx.peer_access(to, from),
+                prefer_read || (from == 0 && prefer_input_read));
         };
         const auto down = exchange.input_transport(r), up = exchange.output_transport(r);
         failures += expect(down == expected(0, r) && up == expected(r, 0),
@@ -247,7 +249,31 @@ int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged,
         }
     };
     fill(200);
-    queue();
+    {
+        ninfer::prefill_profile::Session profile(512, 512);
+        {
+            ninfer::prefill_profile::Section section("moe_test");
+            queue();
+        }
+        const auto summary = profile.report(root, 0, 0);
+        std::size_t direct = 0, d2h = 0, h2d = 0;
+        for (const auto& [key, total] : summary.totals) {
+            const auto& [dev, group, stage, source, destination] = key;
+            if (group != "moe_test") { continue; }
+            if (stage == "p2p_read" || stage == "p2p_write") { direct += total.bytes; }
+            if (stage == "staged_d2h" || stage == "shared_input_d2h") { d2h += total.bytes; }
+            if (stage == "staged_h2d" || stage == "shared_input_h2d") { h2d += total.bytes; }
+        }
+        std::size_t payload = 0;
+        for (const auto size : sizes) { payload += size; }
+        failures += expect(summary.dropped == 0, "expert exchange profile reads all events");
+        failures += expect(direct == direct_copies * payload,
+                           "expert profile counts one physical copy for each direct hop");
+        failures += expect(d2h == (std::size_t(staged_inputs != 0) + staged_outputs) * payload,
+                           "expert profile counts a shared host download only once");
+        failures += expect(h2d == (staged_inputs + staged_outputs) * payload,
+                           "expert profile counts every host upload");
+    }
     check_round(200, "an eager expert exchange delivers every peer's bytes");
 
     cudaGraph_t graph = nullptr;
@@ -322,22 +348,35 @@ int check_ordered_holder_link(ninfer::DeviceContext& ctx, bool force_staged, std
     failures += expect(up.transport() == expected(1, 0), "ordered up uses verified P2P");
 
     ninfer::DeviceBinding root(ctx.rank(0).device);
-    ninfer::DeviceBuffer source(bytes), destination(bytes);
-    ninfer::DeviceBuffer middle;
+    ninfer::DeviceBuffer source(bytes), destination(bytes), position(sizeof(int)), returned(sizeof(int));
+    ninfer::DeviceBuffer middle, peer_position;
     {
         ninfer::DeviceBinding peer(ctx.rank(1).device);
         middle = ninfer::DeviceBuffer(bytes);
+        peer_position = ninfer::DeviceBuffer(sizeof(int));
     }
     const auto from  = ctx.rank(0).stream;
     const auto to    = ctx.rank(1).stream;
+    const bool paired = ninfer::direct_link(down.transport());
+    ninfer::StageLink pos_up(ctx, 1, 0, {.slot_bytes = sizeof(int), .force_staged = force_staged,
+                                          .prefer_peer = true, .prefer_peer_read = prefer_read});
     const auto round = [&] {
-        down.ordered_transfer(source.p, middle.p, bytes, 0, from, to);
+        if (paired) {
+            down.ordered_transfer_pair(source.p, middle.p, bytes, position.p, peer_position.p,
+                                       sizeof(int), 0, from, to);
+        } else {
+            down.ordered_transfer(source.p, middle.p, bytes, 0, from, to);
+        }
         up.ordered_transfer(middle.p, destination.p, bytes, 0, to, from);
+        if (paired) { pos_up.ordered_transfer(peer_position.p, returned.p, sizeof(int), 0, to, from); }
     };
     const auto fill = [&](unsigned seed) {
         const auto sent = pattern(bytes, seed);
         CUDA_CHECK(cudaMemcpy(source.p, sent.data(), bytes, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemset(destination.p, 0, bytes));
+        const int pos = int(seed * 19 + 10);
+        CUDA_CHECK(cudaMemcpy(position.p, &pos, sizeof(pos), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(returned.p, 0, sizeof(pos)));
         CUDA_CHECK(cudaDeviceSynchronize());
     };
     const auto verify = [&](unsigned seed) {
@@ -345,9 +384,37 @@ int check_ordered_holder_link(ninfer::DeviceContext& ctx, bool force_staged, std
         std::vector<std::uint8_t> got(bytes);
         CUDA_CHECK(cudaMemcpy(got.data(), destination.p, bytes, cudaMemcpyDeviceToHost));
         failures += expect_payload(got, pattern(bytes, seed), "ordered round trip exact bytes");
+        if (paired) {
+            int pos = 0;
+            CUDA_CHECK(cudaMemcpy(&pos, returned.p, sizeof(pos), cudaMemcpyDeviceToHost));
+            failures += expect(pos == int(seed * 19 + 10), "paired position survives graph replay");
+        }
     };
     fill(1);
-    round();
+    {
+        ninfer::prefill_profile::Session profile(512, 512);
+        {
+            ninfer::prefill_profile::Section section("holder_test");
+            round();
+        }
+        const auto summary = profile.report(from, 0, 0);
+        failures += expect(summary.dropped == 0, "profile reads all cross-device timings");
+        const auto check_direction = [&](LinkTransport transport, int source_dev, int dest_dev) {
+            if (!ninfer::direct_link(transport)) { return; }
+            using Key = ninfer::prefill_profile::Session::Key;
+            const bool read = transport == LinkTransport::PeerRead;
+            const Key key{read ? dest_dev : source_dev, "holder_test",
+                          read ? "p2p_read" : "p2p_write", source_dev, dest_dev};
+            const auto it = summary.totals.find(key);
+            const auto count = paired ? 2U : 1U;
+            const auto payload = bytes + (paired ? sizeof(int) : 0U);
+            failures += expect(it != summary.totals.end() && it->second.calls == count &&
+                                it->second.bytes == payload,
+                                "P2P profile counts copies on their actual issuing device");
+        };
+        check_direction(down.transport(), ctx.rank(0).device, ctx.rank(1).device);
+        check_direction(up.transport(), ctx.rank(1).device, ctx.rank(0).device);
+    }
     verify(1);
     cudaGraph_t graph          = nullptr;
     cudaGraphExec_t executable = nullptr;
@@ -374,7 +441,7 @@ int check_ordered_holder_link(ninfer::DeviceContext& ctx, bool force_staged, std
                                "P2P graph copies directly between device buffers");
             ++copies;
         }
-        failures += expect(copies == 2, "one direct copy in each direction");
+        failures += expect(copies == 4, "paired activation and position copies in each direction");
     }
     CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
     for (unsigned seed : {2U, 3U, 4U}) {
@@ -473,6 +540,42 @@ int run() {
     failures += expect(ctx.same_physical_device(0, 2), "ranks sharing a card are grouped");
     failures += expect_throws([&] { (void)ctx.rank(3); }, "a rank past the end is rejected");
 
+    // Profiling does not alter payloads and counts each physical transfer once, even when a
+    // staged payload is pipelined. A session is explicitly armed here independently of its env.
+    {
+        constexpr std::size_t bytes = 512 * 1024 + 7;
+        ninfer::StageLink link(ctx, 0, 1, {.slot_bytes = bytes, .force_staged = true});
+        DeviceBytes source(bytes), destination(bytes);
+        const auto sent = pattern(bytes, 314);
+        source.upload(sent);
+        const auto from = ctx.rank(0).stream, to = ctx.rank(1).stream;
+        cudaEvent_t join = nullptr;
+        CUDA_CHECK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
+        {
+            ninfer::prefill_profile::Session profile(512, 512);
+            {
+                ninfer::prefill_profile::Section section("test");
+                link.ordered_transfer(source.get(), destination.get(), bytes, 0, from, to);
+                CUDA_CHECK(cudaEventRecord(join, to));
+                CUDA_CHECK(cudaStreamWaitEvent(from, join, 0));
+            }
+            const auto summary = profile.report(from, 0, 0);
+            using Key = ninfer::prefill_profile::Session::Key;
+            const auto d2h = summary.totals.find(Key{0, "test", "staged_d2h", 0, -1});
+            const auto h2d = summary.totals.find(Key{0, "test", "staged_h2d", -1, 0});
+            failures += expect(summary.dropped == 0, "profile does not drop transfer timings");
+            failures += expect(d2h != summary.totals.end() && d2h->second.bytes == bytes &&
+                                d2h->second.calls == ninfer::kLinkPipelineDepth,
+                                "profile counts exact D2H payload bytes");
+            failures += expect(h2d != summary.totals.end() && h2d->second.bytes == bytes &&
+                                h2d->second.calls == ninfer::kLinkPipelineDepth,
+                                "profile counts exact H2D payload bytes");
+            failures += expect_payload(destination.download(), sent, "profiled staged transfer preserves payload");
+        }
+        failures += expect(ninfer::prefill_profile::active == nullptr, "profiling is scoped");
+        CUDA_CHECK(cudaEventDestroy(join));
+    }
+
     // A ring of device slots past the card is refused as DeviceMemoryExhausted, which a load that
     // chose its own drafts takes as the cue to load again without them.
     {
@@ -523,6 +626,8 @@ int run() {
             failures += check_expert_exchange(cards, false, false, true);
             failures += check_expert_exchange(cards, false, true, true);
             failures += check_expert_exchange(cards, false, true, true, true);
+            failures += check_expert_exchange(cards, false, false, true, false, true);
+            failures += check_expert_exchange(cards, false, true, true, false, true);
             failures += check_expert_exchange(cards, true, true, true);
         }
         CUDA_CHECK(cudaSetDevice(ctx.rank(0).device)); // the last context left another card current

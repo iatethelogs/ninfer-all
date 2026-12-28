@@ -38,6 +38,23 @@ RUN apt-get update \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# --- hardware-qualification image (opt-in; not included in the server runtime) ---------------------
+# This target compiles the actual regression tests against the same source and toolchain as the server.
+# Run on an idle GPU host with the artifact mounted read-only. No model is downloaded at build time.
+FROM toolchain AS qualification
+ARG ARCHS=86
+ARG JOBS=2
+WORKDIR /src
+COPY . .
+RUN NINFER_CUDA_ARCH="$ARCHS" NINFER_BUILD_DIR=/qualification-build NINFER_TESTS=ON \
+      NINFER_JOBS="$JOBS" scripts/build-native.sh configure \
+    && NINFER_BUILD_DIR=/qualification-build NINFER_JOBS="$JOBS" scripts/build-native.sh target \
+         ninfer_cli_options_test ninfer_serve_options_test ninfer_multi_gpu_test \
+         ninfer_mistral5_attention_placement_test ninfer_mistral5_distributed_attention_real_test \
+         ninfer_mistral5_distributed_attention_slots_real_test
+WORKDIR /src
+CMD ["ctest", "--test-dir", "/qualification-build", "--output-on-failure", "-R", "^ninfer_(cli_options|serve_options|multi_gpu|mistral5_attention_placement|mistral5_distributed_attention(_slots)?_real)_test$"]
+
 # --- build -----------------------------------------------------------------------------------------
 FROM toolchain AS build
 ARG ARCHS="75;80;86;89;120a"
@@ -78,6 +95,8 @@ COPY --from=build /dist/ /
 # GeForce cards.
 FROM ubuntu:${UBUNTU_VERSION} AS runtime
 ARG UBUNTU_VERSION
+# Driver compatibility floor, independently of the toolkit patch version.
+ARG CUDA_REQUIREMENT=13.0
 ARG DEBIAN_FRONTEND=noninteractive
 # The libraries first, from the package lists alone: this layer changes with a dependency, not with
 # every build of the binaries, so an update pulls little more than the binaries.
@@ -111,10 +130,11 @@ COPY docker/entrypoint.sh /usr/local/bin/ninfer-entrypoint
 COPY scripts/nvidia-application-profile.json /etc/nvidia/nvidia-application-profiles-rc.d/50-ninfer
 
 # nvidia-smi (the "utility" capability) is how the entrypoint reads the GPU's compute capability.
-# Any driver of the CUDA 13 branch runs these binaries through minor-version compatibility.
+# The default CUDA 13 build uses minor-version compatibility. CUDA 12.9 builds set
+# CUDA_REQUIREMENT=12.9; the NVIDIA driver remains provided by the host.
 ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
-    NVIDIA_REQUIRE_CUDA="cuda>=13.0" \
+    NVIDIA_REQUIRE_CUDA="cuda>=${CUDA_REQUIREMENT}" \
     NINFER_MODEL_DIR=/models \
     NINFER_DEVICE_PROFILES=/cache/device-profiles.json \
     NINFER_HOST=0.0.0.0 \

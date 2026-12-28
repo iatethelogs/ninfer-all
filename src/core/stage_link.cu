@@ -2,6 +2,7 @@
 
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/prefill_profile.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -173,6 +174,9 @@ void StageLink::send_payload(const void* source, std::size_t bytes, std::size_t 
                                     ? cudaMemcpyDeviceToHost
                                     : cudaMemcpyDeviceToDevice;
     DeviceBinding bind(from_device_);
+    prefill_profile::Scope timing(transport_ == LinkTransport::StagedHost ? "staged_d2h" : "local_copy",
+                                  from_stream, bytes, from_device_,
+                                  transport_ == LinkTransport::StagedHost ? -1 : to_device_);
     check(cudaMemcpyAsync(ring_[slot].data, source, bytes, kind, from_stream), "send_payload");
 }
 
@@ -186,6 +190,9 @@ void StageLink::recv_payload(void* destination, std::size_t bytes, std::size_t s
                                     ? cudaMemcpyHostToDevice
                                     : cudaMemcpyDeviceToDevice;
     DeviceBinding bind(to_device_);
+    prefill_profile::Scope timing(transport_ == LinkTransport::StagedHost ? "staged_h2d" : "local_copy",
+                                  to_stream, bytes,
+                                  transport_ == LinkTransport::StagedHost ? -1 : from_device_, to_device_);
     check(cudaMemcpyAsync(destination, ring_[slot].data, bytes, kind, to_stream), "recv_payload");
 }
 
@@ -197,6 +204,7 @@ void StageLink::wait_drained(std::size_t slot, cudaStream_t from_stream) {
     const unsigned long long capture = capture_id(from_stream);
     for (std::size_t piece = 0; piece < ring_[slot].pieces; ++piece) {
         if (ring_[slot].drained_capture[piece] != capture) { continue; }
+        prefill_profile::Scope wait("link_wait_drained", from_stream, 0, to_device_, from_device_);
         check(cudaStreamWaitEvent(from_stream, ring_[slot].drained[piece], 0), "wait_drained");
     }
 }
@@ -212,6 +220,7 @@ void StageLink::wait_filled(std::size_t slot, cudaStream_t to_stream) {
     check_slot(slot, 0);
     DeviceBinding bind(to_device_);
     for (std::size_t piece = 0; piece < ring_[slot].pieces; ++piece) {
+        prefill_profile::Scope wait("link_wait_filled", to_stream, 0, from_device_, to_device_);
         check(cudaStreamWaitEvent(to_stream, ring_[slot].filled[piece], 0), "wait_filled");
     }
 }
@@ -247,6 +256,9 @@ void StageLink::send(const void* source, std::size_t bytes, std::size_t slot,
         const std::size_t offset = std::min(piece * piece_bytes, bytes);
         const std::size_t length = std::min(piece_bytes, bytes - offset);
         if (length != 0) {
+            prefill_profile::Scope timing(transport_ == LinkTransport::StagedHost ? "staged_d2h" : "local_copy",
+                                          from_stream, length, from_device_,
+                                          transport_ == LinkTransport::StagedHost ? -1 : to_device_);
             check(cudaMemcpyAsync(static_cast<std::byte*>(target.data) + offset,
                                   static_cast<const std::byte*>(source) + offset, length, kind,
                                   from_stream),
@@ -273,10 +285,16 @@ void StageLink::recv(void* destination, std::size_t bytes, std::size_t slot,
     for (std::size_t piece = 0; piece < pieces; ++piece) {
         const std::size_t offset = std::min(piece * piece_bytes, bytes);
         const std::size_t length = std::min(piece_bytes, bytes - offset);
-        check(cudaStreamWaitEvent(to_stream, source.filled[piece], 0), "recv wait");
+        {
+            prefill_profile::Scope wait("link_wait_filled", to_stream, 0, from_device_, to_device_);
+            check(cudaStreamWaitEvent(to_stream, source.filled[piece], 0), "recv wait");
+        }
         // Read after the wait: only then is `to_stream` part of the capture the send was in.
         const unsigned long long capture = capture_id(to_stream);
         if (length != 0) {
+            prefill_profile::Scope timing(transport_ == LinkTransport::StagedHost ? "staged_h2d" : "local_copy",
+                                          to_stream, length,
+                                          transport_ == LinkTransport::StagedHost ? -1 : from_device_, to_device_);
             check(cudaMemcpyAsync(static_cast<std::byte*>(destination) + offset,
                                   static_cast<const std::byte*>(source.data) + offset, length,
                                   kind, to_stream),
@@ -295,6 +313,7 @@ void StageLink::direct_send(const void* source, void* destination, std::size_t b
     if (!direct_link(transport_)) { throw std::logic_error("direct_send needs a peer link"); }
     DeviceBinding bind(from_device_);
     if (transport_ == LinkTransport::PeerWrite && bytes) {
+        prefill_profile::Scope timing("p2p_write", from_stream, bytes, from_device_, to_device_);
         check(cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDeviceToDevice, from_stream),
               "peer write");
     }
@@ -306,8 +325,12 @@ void StageLink::direct_recv(const void* source, void* destination, std::size_t b
     check_slot(slot, bytes);
     if (!direct_link(transport_)) { throw std::logic_error("direct_recv needs a peer link"); }
     DeviceBinding bind(to_device_);
-    check(cudaStreamWaitEvent(to_stream, ring_[slot].filled[0], 0), "peer transfer wait");
+    {
+        prefill_profile::Scope wait("link_wait_filled", to_stream, 0, from_device_, to_device_);
+        check(cudaStreamWaitEvent(to_stream, ring_[slot].filled[0], 0), "peer transfer wait");
+    }
     if (transport_ == LinkTransport::PeerRead && bytes) {
+        prefill_profile::Scope timing("p2p_read", to_stream, bytes, from_device_, to_device_);
         check(cudaMemcpyAsync(destination, source, bytes, cudaMemcpyDeviceToDevice, to_stream),
               "peer read");
     }
@@ -324,6 +347,42 @@ void StageLink::ordered_transfer(const void* source, void* destination, std::siz
     }
     direct_send(source, destination, bytes, slot, from_stream);
     direct_recv(source, destination, bytes, slot, to_stream);
+}
+
+void StageLink::ordered_transfer_pair(const void* source, void* destination, std::size_t bytes,
+                                       const void* aux_source, void* aux_destination,
+                                       std::size_t aux_bytes, std::size_t slot,
+                                       cudaStream_t from_stream, cudaStream_t to_stream) {
+    check_slot(slot, bytes);
+    check_slot(slot, aux_bytes);
+    if (!direct_link(transport_)) {
+        throw std::logic_error("ordered_transfer_pair requires direct peer access");
+    }
+    const auto copy = [&](const char* stage, cudaStream_t on, const void* src, void* dst,
+                          std::size_t count) {
+        if (!count) { return; }
+        prefill_profile::Scope timing(stage, on, count, from_device_, to_device_);
+        check(cudaMemcpyAsync(dst, src, count, cudaMemcpyDeviceToDevice, on), stage);
+    };
+    {
+        DeviceBinding bind(from_device_);
+        if (transport_ == LinkTransport::PeerWrite) {
+            copy("p2p_write", from_stream, source, destination, bytes);
+            copy("p2p_write", from_stream, aux_source, aux_destination, aux_bytes);
+        }
+        check(cudaEventRecord(ring_[slot].filled[0], from_stream), "peer transfer fence");
+    }
+    {
+        DeviceBinding bind(to_device_);
+        {
+            prefill_profile::Scope wait("link_wait_filled", to_stream, 0, from_device_, to_device_);
+            check(cudaStreamWaitEvent(to_stream, ring_[slot].filled[0], 0), "peer transfer wait");
+        }
+        if (transport_ == LinkTransport::PeerRead) {
+            copy("p2p_read", to_stream, source, destination, bytes);
+            copy("p2p_read", to_stream, aux_source, aux_destination, aux_bytes);
+        }
+    }
 }
 
 } // namespace ninfer

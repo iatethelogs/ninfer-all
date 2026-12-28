@@ -62,10 +62,12 @@ public:
     // service while other branches of the pass stay open (Mistral 5 Nano's divided host and disk
     // experts beside its weight read-ahead). `prefer_peer` opts into verified P2P, and
     // `prefer_peer_read` prefers receiver-issued copies when both directions are available.
+    // `prefer_input_read` independently prefers reads for the broadcast only, leaving
+    // replies as writes so each peer can send its part without serializing them on the root.
     ExpertParallelExchange(const DeviceContext& context, std::size_t input_bytes,
                            std::size_t part_bytes, bool force_staged = false,
                            bool graph_waits = false, bool prefer_peer = false,
-                           bool prefer_peer_read = false);
+                           bool prefer_peer_read = false, bool prefer_input_read = false);
     ~ExpertParallelExchange();
 
     ExpertParallelExchange(const ExpertParallelExchange&)            = delete;

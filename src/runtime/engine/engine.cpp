@@ -1295,7 +1295,7 @@ public:
     template <typename Instance>
     [[nodiscard]] static std::uint32_t whole_chunk(const EngineOptions& options) {
         if constexpr (std::is_same_v<Instance, runtime::Mistral5Instance>) {
-            return std::min({8192U, options.prefill_chunk != 0 ? options.prefill_chunk : 8192U,
+            return std::min({16384U, options.prefill_chunk != 0 ? options.prefill_chunk : 8192U,
                              std::max(256U, options.max_context)});
         }
         return 2048;

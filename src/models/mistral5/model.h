@@ -109,6 +109,7 @@ struct MatrixRanks {
     std::vector<int> attention; // target DSA sublayers, by pattern position
     std::vector<int> gdp;       // target recurrent GDP mixers, by pattern position
     int head = 0;
+    bool compact_mixers = false;
 
     [[nodiscard]] int mlp_rank(std::size_t layer) const {
         return layer < mlp.size() ? mlp[layer] : 0;
@@ -140,7 +141,8 @@ struct MatrixRanks {
 [[nodiscard]] MatrixRanks
 place_matrices(const artifact::Reader& reader, const std::function<bool(std::string_view)>& loaded,
                std::span<const std::uint64_t> free_bytes, std::uint64_t state_bytes, double share,
-               std::uint64_t attention_bytes = 0, std::uint64_t gdp_state_bytes = 0);
+               std::uint64_t attention_bytes = 0, std::uint64_t gdp_state_bytes = 0,
+               std::span<const std::uint8_t> compact_penalties = {});
 
 bool is_mistral5(const artifact::Reader& reader);
 std::unique_ptr<Model>

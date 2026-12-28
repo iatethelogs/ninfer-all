@@ -503,7 +503,8 @@ MatrixRanks place_matrices(const artifact::Reader& reader,
                            const std::function<bool(std::string_view)>& loaded,
                            std::span<const std::uint64_t> free_bytes, std::uint64_t state_bytes,
                            double share, std::uint64_t attention_bytes,
-                           std::uint64_t gdp_state_bytes) {
+                           std::uint64_t gdp_state_bytes,
+                           std::span<const std::uint8_t> compact_penalties) {
     // Another device's own part: the exchange, its transfer banks and a cache worth the name.
     constexpr std::uint64_t kPeerRoom = std::uint64_t(4) << 30;
     // What the count may lack of what the executor asks for.
@@ -529,11 +530,36 @@ MatrixRanks place_matrices(const artifact::Reader& reader,
     std::uint64_t least = stored_bytes(reader, loaded) + state_bytes + workspace + bank;
     std::vector<std::uint64_t> room(free_bytes.begin(), free_bytes.end());
     std::vector<std::uint64_t> mixer_workspace(room.size(), 0);
+    constexpr std::uint64_t peer_attention_workspace = std::uint64_t(768) << 20;
+    constexpr std::uint64_t peer_gdp_workspace = std::uint64_t(1024) << 20;
+    // Experimental comparison to the byte-balanced mode. Aim for fewer round trips
+    // while budgeting the same full slot states, second bank, span and root spare.
+    // If the compact heuristic cannot meet that estimate, use the existing placement
+    // (including its optional head/MLP offload) without retaining any partial plan.
+    if (!compact_penalties.empty() && gdp_state_bytes && attention_bytes && room.size() > 1) {
+        const auto desired = least + bank + (flash ? kSpanRoom<Flash> : kSpanRoom<Nano>) + kSpare;
+        const auto target = desired > room[0] ? desired - room[0] : 0;
+        std::vector<std::uint64_t> attention_payloads(pattern.size()), gdp_payloads(pattern.size());
+        for (std::size_t i = 0; i < pattern.size(); ++i) {
+            if (pattern[i] == '*') {
+                attention_payloads[i] = with(block(i) + "attention/") + attention_bytes;
+            } else if (pattern[i] == 'M') {
+                gdp_payloads[i] = with(block(i) + "attention/") + gdp_state_bytes;
+            }
+        }
+        if (auto plan = compact_mixer_placement(attention_payloads, gdp_payloads, room, target,
+                                                kPeerRoom, peer_attention_workspace,
+                                                peer_gdp_workspace, compact_penalties)) {
+            out.attention = std::move(plan->attention.ranks);
+            out.gdp = std::move(plan->gdp.ranks);
+            out.compact_mixers = true;
+            return out;
+        }
+    }
     // Each target DSA has one KV head: splitting heads cannot distribute its index, keys and
     // values. Move a whole attention sublayer instead, with all its matrices and both sequences'
     // maximum FP8 cache rows. The peer also needs its own score/projection workspace.
     if (attention_bytes && room.size() > 1) {
-        constexpr std::uint64_t peer_attention_workspace = std::uint64_t(768) << 20;
         const auto desired = least + bank + (flash ? kSpanRoom<Flash> : kSpanRoom<Nano>);
         auto target        = desired > room[0] ? desired - room[0] : 0;
         std::vector<std::uint64_t> payloads(pattern.size());
@@ -553,7 +579,6 @@ MatrixRanks place_matrices(const artifact::Reader& reader,
         // GDP and DSA reuse their largest projection scratch; the per-rank combined estimate
         // leaves room for DSA's additional index workspaces. The exact allocation is checked
         // at startup, with smaller prompt chunks retried before rejecting the requested layout.
-        constexpr std::uint64_t peer_gdp_workspace = std::uint64_t(1024) << 20;
         std::vector<std::uint64_t> payloads(pattern.size());
         for (std::size_t i = 0; i < pattern.size(); ++i) {
             if (pattern[i] == 'M') {

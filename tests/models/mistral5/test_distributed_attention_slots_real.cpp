@@ -79,6 +79,7 @@ int main() {
         }
         require(options.devices.size() >= 2, "need two or more GPUs");
         options.tensor_parallel  = true;
+        options.fast_prefill = std::getenv("NINFER_MISTRAL5_TEST_FAST_PREFILL") != nullptr;
         const bool balanced      = std::getenv("NINFER_MISTRAL5_TEST_BALANCED") != nullptr;
         options.tensor_attention =
             balanced ? TensorAttention::BalancedLayers : TensorAttention::Layers;
@@ -103,6 +104,9 @@ int main() {
         if (fixed) { options.expert_cache_bytes = 128ULL << 20; }
         options.max_context = long_run ? 524288 : 8192;
         options.prefill_chunk = long_run || wide ? 4096 : 512;
+        if (const char* chunk = std::getenv("NINFER_MISTRAL5_TEST_CHUNK")) {
+            options.prefill_chunk = std::uint32_t(std::stoul(chunk));
+        }
         options.cuda_graph_mode       = CudaGraphMode::On;
         options.context_cache.enabled = true;
         options.structured_output = true; // also exercise banned-word holds with rank-local GDP
@@ -140,11 +144,14 @@ int main() {
         auto& e    = *built.instance->executor;
         const bool host = options.tensor_parallel_transport == TensorParallelTransport::Host;
         const bool pull = options.tensor_parallel_transport == TensorParallelTransport::PeerRead;
+        const char* input_mode = std::getenv("NINFER_MISTRAL5_MOE_INPUT");
+        const bool input_read = options.tensor_parallel_transport == TensorParallelTransport::Auto &&
+                                input_mode && std::string_view(input_mode) == "read";
         std::size_t staged_in = 0, staged_out = 0;
         for (std::size_t rank = 1; rank < device.size(); ++rank) {
             const auto [in, out] = e.expert_transport(rank);
             require(in == ordered_link_transport(false, host, !host,
-                        device.peer_access(0, rank), device.peer_access(rank, 0), pull) &&
+                        device.peer_access(0, rank), device.peer_access(rank, 0), pull || input_read) &&
                     out == ordered_link_transport(false, host, !host,
                         device.peer_access(rank, 0), device.peer_access(0, rank), pull),
                     "actual expert exchange transport did not match verified topology");

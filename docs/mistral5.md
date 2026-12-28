@@ -738,8 +738,10 @@ on the root stream. Reset returns granules to their own rank; context images ret
 existing logical layer order, with invalid size/position rejected before transfer. The option fails startup when the requested slots cannot fit instead of publishing a
 smaller shared-context budget. Explicit fixed expert caches reserve all slot KV up front.
 The mode requires distinct physical GPUs, exact FP8 target rows, and host/disk experts.
-Sealed/shared-page KV and lossy `--fast-prefill` are rejected rather than silently mixing
-arithmetic or shortening a context. The existing heads mode stays available.
+Sealed/shared-page KV is rejected rather than silently mixing arithmetic or shortening a
+context. Exact prefill is the default. V3 also supports the existing lossy `--fast-prefill`
+algorithm on relocated DSA/GDP mixers; see [prefill optimization](mistral5-prefill-v3.md).
+The existing heads mode stays available.
 
 #### Balanced mixer placement
 
@@ -782,7 +784,7 @@ the installed driver (12.8 or newer). Do not install a different driver, alter p
 or replace the deployed binary. Once the branch is published, use a separate checkout and build directory:
 
 ```bash
-git clone --branch mistral5-unified-p2p-v2 https://github.com/iatethelogs/ninfer-all.git ninfer-distributed
+git clone --branch mistral5-unified-p2p-v3 https://github.com/iatethelogs/ninfer-all.git ninfer-distributed
 cd ninfer-distributed
 scripts/fetch-media-sources.sh
 cmake -S . -B build-sm86 -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -817,8 +819,8 @@ chunks, 10 experts per token and fully verified P2P, the MoE exchange avoids 492
 of pinned activation staging (2 × 4096 × (768 × 2 + 10 × 4) + 2 × 4 × 4096 × 10 × 768 × 2
 bytes). This is an allocation calculation, not a throughput measurement.
 
-Keep `--expert-cache-mib` unset for elastic expert storage. Remove `--fast-prefill` and
-`--kv-page-budget` if copied from another configuration. The log names each remote
+Keep `--expert-cache-mib` unset for elastic expert storage. Remove `--kv-page-budget`.
+Omit `--fast-prefill` for the exact mode; use it explicitly for a matched lossy comparison. The log names each remote
 attention owner and each direction's activation transport (P2P write, P2P read or pinned host).
 The two requested slots account for 5.125 GiB of target FP8 rows
 (8 × 656 bytes × 1,048,576 positions), plus 1.25 GiB for MTP's existing BF16 rows if enabled,
@@ -878,6 +880,9 @@ invalid and valid image save/restore, graph decode and rollback after a rejected
 a batched decode has reached the context ceiling. GPU tests are opt-in and need a real artifact
 and free GPUs; timings and correctness on CMP 90HX still need execution. No measured
 throughput regression or improvement is claimed.
+
+For the CUDA 12.9/SM86 Docker build and both exact/fast qualification routes, see
+[qualification](mistral5-qualification.md).
 
 ## Prefix reuse
 

@@ -6,6 +6,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
+#include "core/prefill_profile.h"
 #include "core/stage_link.h"
 #include "core/growable_region.h"
 #include "core/image_blocks.h"
@@ -37,6 +38,8 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
@@ -125,7 +128,29 @@ struct Products {
     // The BF16 words of a coded matrix for a wide call's products: the whole matrix, or a band of
     // the head's rows; FP16 ones on a card whose wide calls take linear_fp16() (`fp16`).
     DeviceBuffer words;
+    // Decoded weight locations belong to this particular device's words buffer.
+    std::vector<std::pair<Weight, std::int64_t>> decoded;
+    std::int64_t decoded_end = 0;
+    void clear_decoded() {
+        decoded.clear();
+        decoded_end = 0;
+    }
     std::unique_ptr<WorkspaceArena> block_space; // gguf_project's, for matrices in ggml blocks
+    // Q8_0 layer-local weight cache and Q8_1 activation workspace. Keep these with the
+    // Products/stream that own the allocation, including after a holder swap.
+    DeviceBuffer q8_weights, q8_input, q8_plane, q8_fixup;
+    std::vector<std::pair<Weight, std::int64_t>> rounded;
+    std::int64_t rounded_end = 0;
+    int q8_band = 0;
+
+    void clear_rounded() {
+        rounded.clear();
+        rounded_end = 0;
+    }
+
+    std::size_t integer_bytes() const {
+        return q8_weights.bytes + q8_input.bytes + q8_plane.bytes + q8_fixup.bytes;
+    }
 
     void use_stream(cudaStream_t on) {
         stream = on;
@@ -235,17 +260,11 @@ struct Core : Products {
     ImageFloors image_floors;
     // In a span of several chunks the coded matrices of the layer that runs stay in `words` after
     // its first chunk (`decoded`, their offsets), so each is decoded and converted once a span.
-    std::vector<std::pair<Weight, std::int64_t>> decoded;
-    std::int64_t decoded_end = 0;
     bool keeps_decoded       = false;
     // --fast-prefill: a prompt's wide products of the text layers' matrices with BF16 outputs (not
     // the router's FP32 ones) in integer arithmetic on the MMQ kernels, the weights rounded to
     // ggml Q8_0 rows (`rounded`, each matrix once a layer) and the inputs to Q8_1. The products of
     // a band of q8_band rows pass through an FP32 plane.
-    DeviceBuffer q8_weights, q8_input, q8_plane, q8_fixup;
-    std::vector<std::pair<Weight, std::int64_t>> rounded;
-    std::int64_t rounded_end = 0;
-    int q8_band              = 0;
     bool integer_layers      = false;
     // --fast-prefill: a prompt's grouped expert calls in E4M3 where the card has its tensor cores,
     // in int8 on the other cards of the Ampere tier.
@@ -300,6 +319,9 @@ struct Core : Products {
     // The matrices that another device holds (Matrix::rank): a call's input goes there, the product
     // comes back, and the device computes it on the stream of its experts (on_holder()).
     struct Holder {
+        // Opt-in independent stream, so a remote mixer need not queue behind that rank's
+        // expert traffic. The ordered StageLink round trip still joins the root.
+        std::unique_ptr<OwnedPeerStream> owned_stream;
         std::optional<Products> products;
         std::unique_ptr<StageLink> down, up;
         DeviceBuffer rows, middle; // input and output/intermediate rows
@@ -307,6 +329,8 @@ struct Core : Products {
         std::unique_ptr<StageLink> positions_link;
         DeviceBuffer positions, attention_scratch, attention_scores, attention_top;
         std::size_t slot = 0;
+        std::size_t span_words_bytes = 0;
+        bool span_words = false;
     };
 
     std::vector<Holder> holders; // by rank, empty where the first device holds every matrix
@@ -804,13 +828,8 @@ struct Core : Products {
                 }
                 most = std::max(most, sum);
             }
-            constexpr int widest =
-                std::max({hidden, gdp_out, attention_width, G::mlp, width, latent});
-            q8_band = std::max(128, int(kPlaneBytes / (n * sizeof(float))) / 128 * 128);
-            reserve(q8_weights, std::size_t(most));
-            reserve(q8_input, ops::gguf::matrix_activation_bytes(widest, int(n)));
-            reserve(q8_plane, std::size_t(q8_band) * n * sizeof(float));
-            reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
+            reserve_integer(*this, most, n);
+            memory.workspace_bytes += integer_bytes();
         }
         branch = allocate_state(1);
         memory.workspace_bytes += branch.local_bytes(0);
@@ -971,9 +990,13 @@ struct Core : Products {
             reserve(local, n * routes * sizeof(int));
             const bool distributed = distributed_attention || distributed_recurrence;
             const bool host = distributed && options.tensor_transport == TensorParallelTransport::Host;
+            const char* input_mode = std::getenv("NINFER_MISTRAL5_MOE_INPUT");
+            const bool input_read = distributed && options.tensor_transport == TensorParallelTransport::Auto &&
+                                    input_mode && std::string_view(input_mode) == "read";
             exchange = std::make_unique<ExpertParallelExchange>(
                 device, input_bytes(int(n)), n * routes * latent * sizeof(B), host, graph_waits,
-                distributed && !host, options.tensor_transport == TensorParallelTransport::PeerRead);
+                distributed && !host, options.tensor_transport == TensorParallelTransport::PeerRead,
+                input_read);
             peers.resize(device.size());
             for (std::size_t r = 1; r < peers.size(); ++r) {
                 RankBinding bind(device, r);
@@ -981,7 +1004,8 @@ struct Core : Products {
                 peer.owned_stream = std::make_unique<OwnedPeerStream>(device.rank(r).device);
                 peer.stream = peer.owned_stream->stream;
                 if (!holders.empty() && holders[r].products) {
-                    holders[r].products->use_stream(peer.stream);
+                    auto& h = holders[r];
+                    h.products->use_stream(h.owned_stream ? h.owned_stream->stream : peer.stream);
                 }
                 // Beside an elastic cache, kept_tokens' pairs; a wider chunk borrows its own.
                 peer.elastic           = peer_elastic(r);
@@ -1040,7 +1064,7 @@ struct Core : Products {
         }
         // Prove each remote rank can back all its slots before its expert cache takes the rest.
         // Aggregate VRAM alone is not a valid admission budget.
-        if (distributed_attention) {
+        if (distributed_attention || distributed_recurrence) {
             for (std::size_t r = 1; r < device.size(); ++r) {
                 RankBinding bind(device, r);
                 std::size_t free = 0, total = 0;
@@ -1054,6 +1078,35 @@ struct Core : Products {
                     throw DeviceMemoryExhausted(
                         "Mistral 5: rank " + std::to_string(r) +
                         " lacks room for its attention caches, experts and prompt workspace");
+                }
+                // Cache decoded BF16/MXFP8 matrices on the rank that executes them across
+                // chunks of a span, not just on the root. Upgrade only AFTER accounting
+                // for both full KV slots, banks and prompt loans. Do not trade away a
+                // requested context or shrink the configured chunk to fit this cache.
+                if (r < holders.size() && holders[r].products && span_tokens > n) {
+                    auto& h = holders[r];
+                    auto& p = *h.products;
+                    const char* mode = std::getenv("NINFER_MISTRAL5_HOLDER_WORD_CACHE");
+                    const bool allow = !mode || std::string_view(mode) != "off";
+                    constexpr std::size_t extra_cache_floor = std::size_t(512) << 20;
+                    if (allow && h.span_words_bytes != 0) {
+                        if (h.span_words_bytes <= p.words.bytes) {
+                            h.span_words = true;
+                        } else if (free - required >= h.span_words_bytes + extra_cache_floor) {
+                            try {
+                                p.words = DeviceBuffer(h.span_words_bytes);
+                                h.span_words = true;
+                            } catch (const DeviceMemoryExhausted&) {
+                                // A concurrent allocation or allocator granularity may intervene.
+                                // Retain the single-matrix buffer and exact arithmetic.
+                            }
+                        }
+                    }
+                    if (allow && h.span_words) {
+                        std::fprintf(stderr,
+                            "Mistral 5: rank %zu decoded span cache %.2f MiB\n", r,
+                            double(p.words.bytes) / 1048576.0);
+                    }
                 }
             }
         }
@@ -1155,7 +1208,14 @@ struct Core : Products {
             peer.local        = {};
             peer.intermediate = {};
             peer.workspace    = {};
-            if (!holders.empty()) { holders[r] = {}; }
+            if (!holders.empty()) {
+                auto& h = holders[r];
+                if (h.owned_stream) {
+                    (void)ninfer::wait_for_stream(h.owned_stream->stream);
+                    h.products.reset();
+                }
+                h = {};
+            }
             for (auto& seq : sequences) {
                 seq.kv[r] = {};
                 for (auto* st : {&seq.recurrence, &seq.checkpoint, &seq.held}) {
@@ -1507,7 +1567,7 @@ struct Core : Products {
         const PromptSpanMemory memory =
             span_memory(growing, options.expert_cache_bytes, free - fixed, expert_slots() * held);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
-            const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
+            const std::uint32_t tokens = std::min({options.max_context, chunks * chunk, 65536U});
             if (tokens <= chunk) { continue; }
             if (span_pays(memory, std::uint64_t(tokens - chunk) * span_row, (tokens - 1) / chunk)) {
                 return tokens;
@@ -1641,7 +1701,7 @@ struct Core : Products {
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t words = std::uint64_t(layer_values()) * sizeof(B);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
-            const std::uint32_t tokens = std::min(options.max_context, chunks * chunk);
+            const std::uint32_t tokens = std::min({options.max_context, chunks * chunk, 65536U});
             if (tokens <= chunk) { continue; }
             const std::uint64_t extra = std::uint64_t(tokens - chunk) * span_row + words;
             if (2 * (extra + launch_reserve()) <= free) { return tokens; }
@@ -1655,6 +1715,7 @@ struct Core : Products {
         auto* base                = static_cast<B*>(words.p);
         const std::int64_t values = std::int64_t(rows) * cols;
         const auto decode         = [&](B* to) {
+            prefill_profile::Scope timing("matrix_decode", stream, std::size_t(values) * sizeof(B));
             kernels::decode(w, first, rows, cols, to, stream);
             if (fp16) { kernels::to_half(to, values, stream); }
         };
@@ -1666,8 +1727,7 @@ struct Core : Products {
             if (data == w.data) { return base + at; }
         }
         if ((decoded_end + values) * std::int64_t(sizeof(B)) > std::int64_t(words.bytes)) {
-            decoded.clear();
-            decoded_end = 0;
+            clear_decoded();
         }
         decode(base + decoded_end);
         decoded.emplace_back(w.data, decoded_end);
@@ -1684,6 +1744,18 @@ struct Core : Products {
                ops::gguf::has_matrix_kernel(ops::gguf::GgmlType::Q8_0);
     }
 
+    static void reserve_integer(Products& p, std::int64_t most, std::size_t n,
+                                bool mixer_only = false) {
+        if (!most) { return; }
+        const int widest = mixer_only ? std::max({hidden, gdp_out, attention_width})
+                                      : std::max({hidden, gdp_out, attention_width, G::mlp, width, latent});
+        p.q8_band = std::max(128, int(kPlaneBytes / (n * sizeof(float))) / 128 * 128);
+        p.q8_weights = DeviceBuffer(std::size_t(most));
+        p.q8_input = DeviceBuffer(ops::gguf::matrix_activation_bytes(widest, int(n)));
+        p.q8_plane = DeviceBuffer(std::size_t(p.q8_band) * n * sizeof(float));
+        p.q8_fixup = DeviceBuffer(ops::gguf::matrix_fixup_capacity_bytes());
+    }
+
     // The Q8_0 rows of matrix `w`, rounded at its first wide call of the layer.
     const void* rounded_of(const Matrix& w, int rows, int cols) {
         auto* base = static_cast<std::byte*>(q8_weights.p);
@@ -1691,12 +1763,15 @@ struct Core : Products {
             if (data == w.data) { return base + at; }
         }
         const std::int64_t values = std::int64_t(rows) * cols, bytes = rounded_bytes(values);
-        if (rounded_end + bytes > std::int64_t(q8_weights.bytes)) {
-            rounded.clear();
-            rounded_end = 0;
+        if (bytes > std::int64_t(q8_weights.bytes)) {
+            throw std::logic_error("Mistral 5: insufficient integer weight workspace");
         }
+        if (rounded_end + bytes > std::int64_t(q8_weights.bytes)) { clear_rounded(); }
         const B* words = w.encoded() ? words_of(w, 0, rows, cols) : static_cast<const B*>(w.data);
-        kernels::round_q8_0(words, values, base + rounded_end, stream);
+        {
+            prefill_profile::Scope timing("matrix_round_q8", stream, std::size_t(bytes));
+            kernels::round_q8_0(words, values, base + rounded_end, stream);
+        }
         rounded.emplace_back(w.data, rounded_end);
         rounded_end += bytes;
         return base + rounded.back().second;
@@ -1772,6 +1847,7 @@ struct Core : Products {
 
     // Products of matrices in ggml blocks over the same input rows, which are quantized once.
     void block_products(std::span<const kernels::Projection> parts, const B* x, int cols, int n) {
+        prefill_profile::Scope timing("matrix_blocks", stream);
         int widest = 0;
         for (const auto& p : parts) { widest = std::max(widest, p.rows); }
         const int step = block_tokens(widest);
@@ -1805,6 +1881,7 @@ struct Core : Products {
             block_products(std::span(&one, 1), x, cols, n);
             return;
         }
+        prefill_profile::Scope timing("matrix", stream);
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, stream);
@@ -1860,6 +1937,7 @@ struct Core : Products {
             return;
         }
         if (n <= kernels::projection_tokens) {
+            prefill_profile::Scope timing("matrix", stream);
             kernels::project(parts.data(), int(parts.size()), x, cols, n, stream);
             return;
         }
@@ -2059,6 +2137,7 @@ struct Core : Products {
     // after them.
     void mixer(const Layer& l, Parts parts, const B* x, B* y, B* tmp, int n, const int* at,
                int limit) {
+        prefill_profile::Section profile(l.kind == 'M' ? "gdp" : "dsa");
         if (l.q.rank) {
             Holder& h = holders.at(std::size_t(l.q.rank));
             on_holder(
@@ -2069,7 +2148,7 @@ struct Core : Products {
                                 limit, h.attention_scores, h.attention_top);
                     return middle;
                 },
-                l.kind == '*' ? at : nullptr, l.kind == '*' ? parts.size() : 0);
+                l.kind == '*' ? at : nullptr, l.kind == '*' ? parts.size() : 0, true);
         } else {
             mixer_local(l, parts, x, y, tmp, n, at, limit, scores, top);
         }
@@ -2077,6 +2156,7 @@ struct Core : Products {
 
     void mixer_local(const Layer& l, Parts parts, const B* x, B* y, B* tmp, int n, const int* at,
                      int limit, const DeviceBuffer& local_scores, const DeviceBuffer& local_top) {
+        prefill_profile::Scope timing(l.kind == 'M' ? "gdp_inclusive" : "dsa_inclusive", stream);
         // Each sequence's rows advance its own state. One sequence's are the call's n, which may be
         // a chunk of its part.
         const auto each = [&](auto&& advance) {
@@ -2283,6 +2363,7 @@ struct Core : Products {
     }
 
     void route(const Layer& l, const B* in, B* down, int n) {
+        prefill_profile::Section profile("moe");
         auto* ids  = static_cast<int*>(indices.p);
         auto* gate = static_cast<float*>(router.p);
         linears(std::array<kernels::Projection, 2>{{{l.router, gate, experts, true},
@@ -2329,6 +2410,7 @@ struct Core : Products {
         const auto table = from.tables(l.bank);
         if (staged(n)) {
             const auto stage = [&](const int* which) {
+                prefill_profile::Scope timing("expert_products", on);
                 for (int first = 0; first < n; first += narrow_tokens()) {
                     const int tokens        = std::min(narrow_tokens(), n - first);
                     const std::int64_t pair = std::int64_t(first) * routes;
@@ -2345,10 +2427,17 @@ struct Core : Products {
                 }
             };
             stage(c.cached_ids);
-            from.await(on);
+            {
+                prefill_profile::Scope wait("expert_delivery_await", on);
+                from.await(on);
+            }
             stage(c.missing_ids);
         } else {
-            from.await(on);
+            {
+                prefill_profile::Scope wait("expert_delivery_await", on);
+                from.await(on);
+            }
+            prefill_profile::Scope timing("expert_products", on);
             kernels::expert_products<G>(l, table, count, ids, x, intermediate, products, workspace,
                                         n, routes, on, fast_experts);
         }
@@ -2358,11 +2447,16 @@ struct Core : Products {
     // and routes go to every other device, which computes the rows of its experts' pairs on its
     // own stream and replies with them.
     void send_experts(const Layer& l, const B* down, const int* ids, int n) {
+        prefill_profile::Section profile("moe");
         const std::size_t pairs = std::size_t(n) * routes, rows = n * latent * sizeof(B);
         auto* in                = static_cast<std::byte*>(pack.p);
-        CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(in + rows, ids, pairs * sizeof(int), cudaMemcpyDeviceToDevice,
-                                   stream));
+        {
+            prefill_profile::Scope copy("moe_pack", stream, rows + pairs * sizeof(int),
+                                        device.device, device.device);
+            CUDA_CHECK(cudaMemcpyAsync(in, down, rows, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(in + rows, ids, pairs * sizeof(int), cudaMemcpyDeviceToDevice,
+                                       stream));
+        }
         const std::size_t bytes = input_bytes(n);
         const std::size_t slot  = exchange->send(pack.p, bytes, stream);
         for (std::size_t r = 1; r < peers.size(); ++r) {
@@ -2378,10 +2472,13 @@ struct Core : Products {
                 Layer piece = l;
                 piece.w1    = model.pieces[r][std::size_t(l.bank)].w1;
                 piece.w2    = model.pieces[r][std::size_t(l.bank)].w2;
-                kernels::expert_products<G>(piece, resident(l, r), int(last - first), mine,
-                                            reinterpret_cast<const B*>(input), peer.products(),
-                                            static_cast<B*>(exchange->part(r)), peer.grouping(), n,
-                                            routes, peer.stream, fast_experts);
+                {
+                    prefill_profile::Scope timing("expert_products", peer.stream);
+                    kernels::expert_products<G>(piece, resident(l, r), int(last - first), mine,
+                                                reinterpret_cast<const B*>(input), peer.products(),
+                                                static_cast<B*>(exchange->part(r)), peer.grouping(), n,
+                                                routes, peer.stream, fast_experts);
+                }
                 exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
                 continue;
             }
@@ -2404,6 +2501,7 @@ struct Core : Products {
     }
 
     void feed_forward(const Layer& l, const B* x, B* y, B* tmp, int n) {
+        prefill_profile::Section profile("ffn");
         const int dim       = l.kind == '-' ? G::mlp : width;
         const auto multiply = [&](const B* in, B* middle, B* out) {
             linear(l.up, in, middle, dim, hidden, n);
@@ -2421,6 +2519,7 @@ struct Core : Products {
 
     // The logits of n normed rows.
     void project_head(const B* x, B* out, int n) {
+        prefill_profile::Section profile("head");
         if (model.head.rank) {
             on_holder(model.head.rank, x, out, n, vocab, [&](B* rows, B* middle) {
                 linear(model.head, rows, middle, vocab, hidden, n);
@@ -2434,11 +2533,12 @@ struct Core : Products {
     // A product of n rows by matrices that device `rank` holds: the rows of `x` go there,
     // `multiply` runs with that device current and its Products in place of the first device's,
     // from the rows and a buffer to where it returns, and the result's rows of `values` come to
-    // `out`. The words that the first device keeps for a span, and --fast-prefill's integer
-    // products, stay out of it.
+    // `out`. The root's decoded cache stays on the root. Distributed target mixers may use
+    // their own integer cache; legacy holder FFN/head arithmetic is deliberately unchanged.
     template <class Multiply>
     void on_holder(int rank, const B* x, B* out, int n, int values, Multiply&& multiply,
-                   const int* at = nullptr, std::size_t positions_count = 0) {
+                   const int* at = nullptr, std::size_t positions_count = 0,
+                   bool mixer = false) {
         Holder& holder         = holders.at(std::size_t(rank));
         const std::size_t slot = std::exchange(holder.slot, 1 - holder.slot);
         const std::size_t in   = std::size_t(n) * hidden * sizeof(B),
@@ -2458,6 +2558,7 @@ struct Core : Products {
         void* output = out;
         if (bridge_input) {
             if (in > holder_bridge.bytes) { throw std::logic_error("Mistral 5: holder bridge input"); }
+            prefill_profile::Scope copy("vmm_bridge", root_stream, in, device.device, device.device);
             CUDA_CHECK(cudaMemcpyAsync(holder_bridge.p, x, in, cudaMemcpyDeviceToDevice, root_stream));
             input = holder_bridge.p;
         }
@@ -2465,11 +2566,20 @@ struct Core : Products {
             if (back > holder_bridge.bytes) { throw std::logic_error("Mistral 5: holder bridge output"); }
             output = holder_bridge.p;
         }
-        holder.down->ordered_transfer(input, holder.rows.p, in, slot, root_stream, peer_stream);
-        if (at) {
-            holder.positions_link->ordered_transfer(at, holder.positions.p,
-                                                    positions_count * sizeof(int), slot,
-                                                    root_stream, peer_stream);
+        if (at && direct_link(holder.down->transport()) &&
+            holder.positions_link->transport() == holder.down->transport()) {
+            // The same root dependency protects both inputs. A second event round trip
+            // for a handful of position integers does not help the receiving mixer.
+            holder.down->ordered_transfer_pair(input, holder.rows.p, in, at, holder.positions.p,
+                                               positions_count * sizeof(int), slot,
+                                               root_stream, peer_stream);
+        } else {
+            holder.down->ordered_transfer(input, holder.rows.p, in, slot, root_stream, peer_stream);
+            if (at) {
+                holder.positions_link->ordered_transfer(at, holder.positions.p,
+                                                        positions_count * sizeof(int), slot,
+                                                        root_stream, peer_stream);
+            }
         }
         {
             RankBinding bind(device, std::size_t(rank));
@@ -2479,11 +2589,15 @@ struct Core : Products {
                 Holder& holder;
                 const bool keeps, integers, ahead;
 
-                Turn(Core& c, Holder& h)
+                Turn(Core& c, Holder& h, bool mixer)
                     : core(c), holder(h), keeps(std::exchange(c.keeps_decoded, false)),
                       integers(std::exchange(c.integer_layers, false)),
                       ahead(std::exchange(c.reads_ahead, false)) {
                     std::swap(static_cast<Products&>(core), *holder.products);
+                    // Preserve the root's original fast-prefill policy for relocated DSA/GDP.
+                    // Ordinary FFN/head holders were exact in the legacy implementation.
+                    core.integer_layers = integers && mixer && core.q8_weights.p;
+                    core.keeps_decoded = keeps && holder.span_words;
                 }
 
                 ~Turn() {
@@ -2492,13 +2606,14 @@ struct Core : Products {
                     core.integer_layers = integers;
                     core.reads_ahead    = ahead;
                 }
-            } turn(*this, holder);
+            } turn(*this, holder, mixer);
 
             auto* rows = static_cast<B*>(holder.rows.p);
             const B* result = multiply(rows, static_cast<B*>(holder.middle.p));
             holder.up->ordered_transfer(result, output, back, slot, stream, root_stream);
         }
         if (bridge_output) {
+            prefill_profile::Scope copy("vmm_bridge", root_stream, back, device.device, device.device);
             CUDA_CHECK(cudaMemcpyAsync(out, output, back, cudaMemcpyDeviceToDevice, root_stream));
         }
     }
@@ -2516,14 +2631,29 @@ struct Core : Products {
     void make_holders() {
         const std::size_t n = options.prefill_chunk;
         for (std::size_t r = 1; r < device.size(); ++r) {
-            std::int64_t coded = 0;
+            std::int64_t coded = 0, integer_mixer = 0, span_words = 0;
             std::size_t middle = 0, back = 0;
             bool attention = false, gdp = false;
             const auto count = [&](const Matrix& w, std::int64_t words) {
                 if (w.encoded()) { coded = std::max(coded, words); }
             };
+            const auto count_integer = [&](std::initializer_list<const Matrix*> matrices) {
+                std::int64_t total = 0;
+                for (const Matrix* w : matrices) {
+                    if (*w && !w->blocks) { total += rounded_bytes(w->values); }
+                }
+                integer_mixer = std::max(integer_mixer, total);
+            };
             const auto layer = [&](const Layer& l) {
+                std::int64_t sum = 0;
+                for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate,
+                                        &l.idx_q, &l.idx_k, &l.idx_w, &l.up, &l.down, &l.compress,
+                                        &l.expand, &l.router}) {
+                    if (w->rank == int(r) && w->encoded()) { sum += w->values; }
+                }
+                span_words = std::max(span_words, sum);
                 if (l.kind == '*' && l.q.rank == int(r)) {
+                    count_integer({&l.q, &l.k, &l.v, &l.out, &l.idx_q, &l.idx_k, &l.idx_w});
                     attention = true;
                     for (const Matrix* w :
                          {&l.q, &l.k, &l.v, &l.out, &l.idx_q, &l.idx_k, &l.idx_w}) {
@@ -2533,6 +2663,7 @@ struct Core : Products {
                     back   = std::max(back, n * hidden);
                 }
                 if (l.kind == 'M' && l.q.rank == int(r)) {
+                    count_integer({&l.q, &l.k, &l.v, &l.beta, &l.decay, &l.gate, &l.out});
                     gdp = true;
                     for (const Matrix* w : {&l.q, &l.k, &l.v, &l.beta, &l.decay, &l.gate, &l.out}) {
                         count(*w, w->values);
@@ -2556,6 +2687,7 @@ struct Core : Products {
             if (!middle) { continue; }
             holders.resize(device.size());
             Holder& holder       = holders[r];
+            holder.span_words_bytes = std::size_t(span_words) * sizeof(B);
             const std::size_t in = std::max<std::size_t>(n, Executor::kMaxLogitRows) * hidden;
             const bool distributed = distributed_attention || distributed_recurrence;
             const bool host = distributed && options.tensor_transport == TensorParallelTransport::Host;
@@ -2569,12 +2701,27 @@ struct Core : Products {
                 device, r, 0, StageLinkOptions{.slot_bytes = back * sizeof(B), .force_staged = host,
                     .prefer_peer = direct, .prefer_peer_read = root_pull});
             RankBinding bind(device, r);
+            const char* stream_mode = std::getenv("NINFER_MISTRAL5_MIXER_STREAM");
+            if (distributed && stream_mode && std::string_view(stream_mode) == "separate") {
+                holder.owned_stream = std::make_unique<OwnedPeerStream>(device.rank(r).device);
+            }
             Products& p        = holder.products.emplace(device.rank(r).stream, device.rank(r));
             p.handle_workspace = DeviceBuffer(8U << 20);
             if (!p.tensor_cores) {
                 p.products32 = DeviceBuffer(kernels::product_space * sizeof(float));
             }
             if (coded) { p.words = DeviceBuffer(std::size_t(coded) * sizeof(B)); }
+            // Use the entry device's arithmetic choice, not a peer's profile: moving a
+            // mixer must not introduce extra rounding when the root would keep BF16.
+            // The old integer path requires the Ampere-or-newer matrix kernels.
+            if (options.fast_prefill && q8_weights.p && integer_mixer) {
+                if (device.rank(r).compute_capability() < 80) {
+                    throw std::invalid_argument(
+                        "Mistral 5: fast-prefill distributed mixers require Ampere or newer "
+                        "on their owners when the root uses integer prefill");
+                }
+                reserve_integer(p, integer_mixer, n, true);
+            }
             if (const auto space = block_workspace(std::numeric_limits<int>::max(), int(r))) {
                 p.block_space = std::make_unique<WorkspaceArena>(space);
             }
@@ -2618,20 +2765,23 @@ struct Core : Products {
         return branch.local_bytes(rank) + h.rows.bytes + h.middle.bytes + h.positions.bytes +
                h.attention_scratch.bytes + h.attention_scores.bytes + h.attention_top.bytes +
                p.handle_workspace.bytes + p.products32.bytes + p.words.bytes +
-               (p.block_space ? p.block_space->capacity() : 0);
+               p.integer_bytes() + (p.block_space ? p.block_space->capacity() : 0);
     }
 
     // The routed experts after route(): `sum` takes their latent sum.
     void routed_experts(const Layer& l, const B* down, B* sum, B* routed, B* tmp, int n) {
+        prefill_profile::Section profile("moe");
         const auto* share = static_cast<const float*>(weights.p);
         const auto* ids   = static_cast<const int*>(indices.p);
         B* products       = tmp + n * routes * width;
         if (!delivery && ranges.empty()) {
+            prefill_profile::Scope timing("expert_products", stream);
             kernels::moe<G>(l, resident(l, 0), ids, share, down, tmp, products, sum, routing.p, n,
                             routes, stream, fast_experts);
         } else {
             if (!delivery) {
                 // Rank 0's piece of the banks (the layer's own w1 and w2).
+                prefill_profile::Scope timing("expert_products", stream);
                 kernels::expert_products<G>(l, resident(l, 0), int(ranges[0].second),
                                             static_cast<const int*>(local.p), down, tmp, products,
                                             routing.p, n, routes, stream, fast_experts);
@@ -2668,7 +2818,10 @@ struct Core : Products {
         B* sum  = tmp - n * latent;
         B* down = sum - n * latent;
         CUDA_CHECK(cudaEventRecord(forked.event, stream));
-        CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
+        {
+            prefill_profile::Scope wait("expert_side_wait", side.stream);
+            CUDA_CHECK(cudaStreamWaitEvent(side.stream, forked.event, 0));
+        }
         std::swap(stream, side.stream);
         std::swap(block_space, side.block_space);
         route(l, routed, down, n);
@@ -2679,6 +2832,7 @@ struct Core : Products {
 
     void join_experts() {
         CUDA_CHECK(cudaEventRecord(joined.event, side.stream));
+        prefill_profile::Scope wait("expert_join_wait", stream);
         CUDA_CHECK(cudaStreamWaitEvent(stream, joined.event, 0));
     }
 
@@ -2995,10 +3149,16 @@ struct Core : Products {
         integer_layers = options.fast_prefill && prompting && q8_weights.p;
         fast_experts   = options.fast_prefill && prompting;
         for (const Layer& l : model.layers) {
-            decoded.clear();
-            decoded_end = 0;
-            rounded.clear();
-            rounded_end = 0;
+            clear_decoded();
+            clear_rounded();
+            // Decode/quantize at most once per layer per span on its owning GPU. Each holder
+            // keeps separate offsets. Streams and the enclosing round trip order buffer reuse.
+            for (const int rank : {l.q.rank, l.up.rank}) {
+                if (!rank) { continue; }
+                auto& p = *holders.at(std::size_t(rank)).products;
+                p.clear_decoded();
+                p.clear_rounded();
+            }
             for (int row = 0; row < n; row += chunk) {
                 const int m = std::min(chunk, n - row);
                 layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
@@ -3198,8 +3358,47 @@ struct Core : Products {
                 prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.data()) +
                                                       std::size_t(n) * span_row);
             }
-            run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : TrailRef{}}}, n,
-                int(seq.position) + n, int(rows), int(first));
+            const auto execute = [&] {
+                run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : TrailRef{}}}, n,
+                    int(seq.position) + n, int(rows), int(first));
+            };
+            if (prompting && prefill_profile::enabled()) {
+                // Capture per-rank host-service counters alongside CUDA stream timings. These
+                // count actual bytes scheduled by expert delivery, not activation staging.
+                std::vector<ExpertDeliveryStats> before(device.size());
+                const auto delivery_on = [&](std::size_t rank) -> ExpertDelivery* {
+                    return rank ? (rank < peers.size() ? peers[rank].delivery.get() : nullptr)
+                                : delivery.get();
+                };
+                for (std::size_t r = 0; r < before.size(); ++r) {
+                    if (const auto* d = delivery_on(r)) { before[r] = d->stats(); }
+                }
+                prefill_profile::Session profile(std::size_t(n), int(options.prefill_chunk));
+                {
+                    prefill_profile::Scope timing("root_span_inclusive", stream);
+                    execute();
+                }
+                profile.report(stream, slot, seq.position);
+                for (std::size_t r = 0; r < before.size(); ++r) {
+                    if (const auto* d = delivery_on(r)) {
+                        const auto delta = d->stats() - before[r];
+                        std::fprintf(stderr,
+                            "mistral5-profile rank=%zu device=%d stage=expert_delivery "
+                            "read_bytes=%llu copied_bytes=%llu promoted_bytes=%llu "
+                            "service_ms=%.3f routes=%llu hits=%llu misses=%llu\n",
+                            r, device.rank(r).device,
+                            static_cast<unsigned long long>(delta.read_bytes),
+                            static_cast<unsigned long long>(delta.copied_bytes),
+                            static_cast<unsigned long long>(delta.promoted_bytes),
+                            delta.service_seconds * 1000.0,
+                            static_cast<unsigned long long>(delta.routes),
+                            static_cast<unsigned long long>(delta.hits),
+                            static_cast<unsigned long long>(delta.misses));
+                    }
+                }
+            } else {
+                execute();
+            }
             span_rows      = nullptr;
             prompt_scratch = nullptr;
         }
